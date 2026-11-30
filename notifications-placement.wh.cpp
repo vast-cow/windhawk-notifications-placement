@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              notifications-placement-fork
 // @name            Customize Windows notifications placement - Mouse avoidance
-// @description     Move notifications away from the cursor and align display and dismissal animations with their position
+// @description     Move notifications away from the cursor and align display and dismissal animations with their position. Mouse polling runs only while notifications are displayed.
 // @version         1.2.6
 // @author          m417z
 // @github          https://github.com/m417z
@@ -29,8 +29,9 @@ Move notifications to another monitor or another corner of the screen.
 
 ## Mouse avoidance (local modification)
 
-The mod checks the shortest straight-line distance from the cursor to the
-current notification window rectangle at the **Mouse polling interval (ms)**.
+While notifications are displayed, the mod checks the shortest straight-line
+distance from the cursor to each notification window rectangle at the
+**Mouse polling interval (ms)**.
 The interval is in milliseconds and defaults to 300 ms. Values of 0 or less use
 300 ms. Changes take effect when you save the settings. If the cursor is on the
 same monitor and the distance is at or below **Mouse avoidance distance**,
@@ -142,8 +143,8 @@ number when both are configured.
 - mousePollIntervalMs: 300
   $name: Mouse polling interval (ms)
   $description: >-
-    Time between mouse avoidance checks in milliseconds. Values of 0 or less
-    use the default of 300 ms.
+    Time between mouse avoidance checks in milliseconds while notifications
+    are displayed. Values of 0 or less use the default of 300 ms.
 - animationDirection: automatic
   $name: Notification display and dismissal animation direction
   $description: >-
@@ -1216,34 +1217,127 @@ void RunWindowAction(HWND hwnd, WindowAction action) {
     UnhookWindowsHookEx(hook);
 }
 
-DWORD WINAPI MouseMonitorThread(void*) {
+struct MouseWindowEvent {
+    HWND hwnd;
+    DWORD type;
+};
+
+thread_local std::vector<MouseWindowEvent> g_mouseWindowEvents;
+
+void CALLBACK MouseWindowEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                  LONG objectId, LONG childId, DWORD, DWORD) {
+    if (hwnd && objectId == OBJID_WINDOW && childId == CHILDID_SELF) {
+        g_mouseWindowEvents.push_back({hwnd, event});
+    }
+}
+
+DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
+    HANDLE stopEvent = static_cast<HANDLE>(stopEventParam);
     const int configuredIntervalMs = Wh_GetIntSetting(L"mousePollIntervalMs");
     const DWORD pollIntervalMs = configuredIntervalMs > 0
                                      ? static_cast<DWORD>(configuredIntervalMs)
                                      : kDefaultMousePollIntervalMs;
-    while (WaitForSingleObject(g_mouseStopEvent, pollIntervalMs) ==
-           WAIT_TIMEOUT) {
-        if (g_unloading) {
-            break;
-        }
-        const Settings settings = GetSettings();
-        if (!IsCornerPlacement(settings)) {
-            continue;
-        }
-        for (HWND hwnd : GetCoreWindows()) {
-            if (WaitForSingleObject(g_mouseStopEvent, 0) == WAIT_OBJECT_0) {
-                break;
-            }
-            if (IsWindowVisible(hwnd)) {
-                RunWindowAction(hwnd, WindowAction::avoidMouse);
-            }
+
+    const DWORD processId = GetCurrentProcessId();
+    HWINEVENTHOOK visibilityHook = SetWinEventHook(
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, MouseWindowEventProc,
+        processId, 0, WINEVENT_OUTOFCONTEXT);
+    if (!visibilityHook) {
+        Wh_Log(L"Mouse avoidance: failed to hook window visibility events (%lu)",
+               GetLastError());
+        return 0;
+    }
+    HWINEVENTHOOK nameHook = SetWinEventHook(
+        EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr,
+        MouseWindowEventProc, processId, 0, WINEVENT_OUTOFCONTEXT);
+    if (!nameHook) {
+        Wh_Log(L"Mouse avoidance: failed to hook window name changes (%lu)",
+               GetLastError());
+        UnhookWinEvent(visibilityHook);
+        return 0;
+    }
+
+    std::unordered_set<HWND> visibleTargets;
+    for (HWND hwnd : GetCoreWindows()) {
+        if (IsWindowVisible(hwnd)) {
+            visibleTargets.insert(hwnd);
         }
     }
+
+    ULONGLONG nextPoll = 0;
+    std::vector<MouseWindowEvent> events;
+    while (!g_unloading && WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
+        // Check the first visible target immediately and preserve the deadline
+        // across events while any targets remain visible.
+        if (visibleTargets.empty()) {
+            nextPoll = 0;
+        }
+
+        // Window queries and actions can deliver more events on this thread.
+        // Process a snapshot so callbacks can append safely.
+        events.swap(g_mouseWindowEvents);
+        for (const auto& [hwnd, type] : events) {
+            if (type != EVENT_OBJECT_HIDE && type != EVENT_OBJECT_DESTROY &&
+                IsWindowVisible(hwnd) && GetAncestor(hwnd, GA_ROOT) == hwnd &&
+                IsTargetCoreWindow(hwnd)) {
+                visibleTargets.insert(hwnd);
+            } else {
+                visibleTargets.erase(hwnd);
+            }
+        }
+        events.clear();
+
+        if (!visibleTargets.empty() && GetTickCount64() >= nextPoll) {
+            for (auto it = visibleTargets.begin(); it != visibleTargets.end();) {
+                if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+                    break;
+                }
+                if (IsWindowVisible(*it)) {
+                    RunWindowAction(*it, WindowAction::avoidMouse);
+                    ++it;
+                } else {
+                    it = visibleTargets.erase(it);
+                }
+            }
+            nextPoll = GetTickCount64() + pollIntervalMs;
+        }
+
+        if (!g_mouseWindowEvents.empty()) {
+            continue;
+        }
+
+        DWORD timeout = INFINITE;
+        if (!visibleTargets.empty()) {
+            const ULONGLONG now = GetTickCount64();
+            timeout = now < nextPoll ? static_cast<DWORD>(nextPoll - now) : 0;
+        }
+        DWORD result = MsgWaitForMultipleObjectsEx(
+            1, &stopEvent, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (result == WAIT_OBJECT_0 + 1) {
+            MSG msg{};
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else if (result != WAIT_TIMEOUT) {
+            if (result == WAIT_FAILED) {
+                Wh_Log(L"Mouse avoidance: message wait failed (%lu)",
+                       GetLastError());
+            }
+            break;
+        }
+    }
+
+    UnhookWinEvent(nameHook);
+    UnhookWinEvent(visibilityHook);
     return 0;
 }
 
 void StartMouseMonitor() {
-    if (g_mouseThread || g_unloading) {
+    if (g_mouseThread || g_unloading || !IsCornerPlacement(GetSettings())) {
         return;
     }
     g_mouseStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1251,7 +1345,8 @@ void StartMouseMonitor() {
         Wh_Log(L"Mouse avoidance: failed to create stop event");
         return;
     }
-    g_mouseThread = CreateThread(nullptr, 0, MouseMonitorThread, nullptr, 0, nullptr);
+    g_mouseThread =
+        CreateThread(nullptr, 0, MouseMonitorThread, g_mouseStopEvent, 0, nullptr);
     if (!g_mouseThread) {
         Wh_Log(L"Mouse avoidance: failed to create monitoring thread");
         CloseHandle(g_mouseStopEvent);
