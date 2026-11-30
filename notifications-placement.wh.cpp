@@ -2,7 +2,7 @@
 // @id              notifications-placement-fork
 // @name            Customize Windows notifications placement - Mouse avoidance
 // @description     Move notifications away from the cursor and align display and dismissal animations with their position
-// @version         1.2.5
+// @version         1.2.6
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -29,8 +29,10 @@ Move notifications to another monitor or another corner of the screen.
 
 ## Mouse avoidance (local modification)
 
-Every 300 ms, the mod checks the shortest straight-line distance from the
-cursor to the current notification window rectangle. If the cursor is on the
+The mod checks the shortest straight-line distance from the cursor to the
+current notification window rectangle at the **Mouse polling interval (ms)**.
+The interval is in milliseconds and defaults to 300 ms. Values of 0 or less use
+300 ms. Changes take effect when you save the settings. If the cursor is on the
 same monitor and the distance is at or below **Mouse avoidance distance**,
 the notification moves to an adjacent corner.
 
@@ -137,6 +139,11 @@ number when both are configured.
   $description: >-
     Maximum distance from the notification window in device-independent pixels
     (DIP) at which the notification moves away. Negative values are treated as 0.
+- mousePollIntervalMs: 300
+  $name: Mouse polling interval (ms)
+  $description: >-
+    Time between mouse avoidance checks in milliseconds. Values of 0 or less
+    use the default of 300 ms.
 - animationDirection: automatic
   $name: Notification display and dismissal animation direction
   $description: >-
@@ -216,7 +223,7 @@ Settings GetSettings() {
 // Encode both corners of the last move in a small integer (1..16).
 constexpr wchar_t kAvoidanceCornerProp[] =
     L"Windhawk.notifications-placement-fork.MouseAvoidanceCorner.v2";
-constexpr DWORD kMousePollIntervalMs = 300;
+constexpr DWORD kDefaultMousePollIntervalMs = 300;
 HANDLE g_mouseStopEvent = nullptr;
 HANDLE g_mouseThread = nullptr;
 
@@ -1210,7 +1217,11 @@ void RunWindowAction(HWND hwnd, WindowAction action) {
 }
 
 DWORD WINAPI MouseMonitorThread(void*) {
-    while (WaitForSingleObject(g_mouseStopEvent, kMousePollIntervalMs) ==
+    const int configuredIntervalMs = Wh_GetIntSetting(L"mousePollIntervalMs");
+    const DWORD pollIntervalMs = configuredIntervalMs > 0
+                                     ? static_cast<DWORD>(configuredIntervalMs)
+                                     : kDefaultMousePollIntervalMs;
+    while (WaitForSingleObject(g_mouseStopEvent, pollIntervalMs) ==
            WAIT_TIMEOUT) {
         if (g_unloading) {
             break;
