@@ -1281,8 +1281,9 @@ DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
                 IsWindowVisible(hwnd) && GetAncestor(hwnd, GA_ROOT) == hwnd &&
                 IsTargetCoreWindow(hwnd)) {
                 visibleTargets.insert(hwnd);
-            } else {
-                visibleTargets.erase(hwnd);
+            } else if (visibleTargets.erase(hwnd) && visibleTargets.empty()) {
+                // The next event in this batch may show a new notification.
+                nextPoll = 0;
             }
         }
         events.clear();
