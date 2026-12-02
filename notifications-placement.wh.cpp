@@ -170,9 +170,13 @@ number when both are configured.
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -472,7 +476,7 @@ FrameworkElement FindChildByClassName(FrameworkElement element,
     });
 }
 
-bool IsTargetCoreWindow(HWND hWnd) {
+bool IsNotificationCoreWindow(HWND hWnd) {
     DWORD processId = 0;
     if (!hWnd || !GetWindowThreadProcessId(hWnd, &processId)) {
         return false;
@@ -491,6 +495,28 @@ bool IsTargetCoreWindow(HWND hWnd) {
         }
     }
 
+    return true;
+}
+
+enum class NotificationTitle {
+    empty,
+    nonTarget,
+    target,
+};
+
+PCWSTR NotificationTitleReason(NotificationTitle title) {
+    switch (title) {
+        case NotificationTitle::empty:
+            return L"title empty or unavailable";
+        case NotificationTitle::nonTarget:
+            return L"title is not a target";
+        case NotificationTitle::target:
+            return L"visible target title";
+    }
+    return L"unknown title match";
+}
+
+NotificationTitle MatchNotificationTitle(HWND hwnd, bool logRejection = false) {
     // The window title is locale-dependent, and unfortunately I didn't find a
     // simpler way to identify the target window.
     // String source: Windows.UI.ShellCommon.<locale>.pri
@@ -592,30 +618,50 @@ bool IsTargetCoreWindow(HWND hWnd) {
     // clang-format on
 
     WCHAR szWindowText[256]{};
-    if (GetWindowText(hWnd, szWindowText, ARRAYSIZE(szWindowText)) == 0 ||
-        !newNotificationStrings.contains(szWindowText)) {
-        Wh_Log(L"Not targeting CoreWindow, window text: %s", szWindowText);
-        return false;
+    NotificationTitle title = NotificationTitle::empty;
+    if (GetWindowText(hwnd, szWindowText, ARRAYSIZE(szWindowText)) != 0) {
+        title = newNotificationStrings.contains(szWindowText)
+                    ? NotificationTitle::target
+                    : NotificationTitle::nonTarget;
     }
-
-    return true;
+    if (logRejection && title != NotificationTitle::target) {
+        Wh_Log(L"CoreWindow hwnd=%p ignored (%s), window text: %s", hwnd,
+               NotificationTitleReason(title), szWindowText);
+    }
+    return title;
 }
 
-std::vector<HWND> GetCoreWindows() {
+bool IsTargetCoreWindow(HWND hwnd, bool* candidate = nullptr) {
+    const bool isCandidate = IsNotificationCoreWindow(hwnd);
+    if (candidate) {
+        *candidate = isCandidate;
+    }
+    return isCandidate &&
+           MatchNotificationTitle(hwnd, true) == NotificationTitle::target;
+}
+
+std::vector<HWND> GetCoreWindows(std::unordered_set<HWND>* candidates = nullptr) {
     struct ENUM_WINDOWS_PARAM {
         std::vector<HWND>* hWnds;
+        std::unordered_set<HWND>* candidates;
     };
 
     std::vector<HWND> hWnds;
-    ENUM_WINDOWS_PARAM param = {&hWnds};
+    ENUM_WINDOWS_PARAM param = {&hWnds, candidates};
     EnumWindows(
         [](HWND hWnd, LPARAM lParam) -> BOOL {
             ENUM_WINDOWS_PARAM& param = *(ENUM_WINDOWS_PARAM*)lParam;
 
             DWORD pid = 0;
             GetWindowThreadProcessId(hWnd, &pid);
-            if (pid == GetCurrentProcessId() && IsTargetCoreWindow(hWnd)) {
-                param.hWnds->push_back(hWnd);
+            if (pid == GetCurrentProcessId()) {
+                bool candidate = false;
+                if (IsTargetCoreWindow(hWnd, &candidate)) {
+                    param.hWnds->push_back(hWnd);
+                }
+                if (candidate && param.candidates) {
+                    param.candidates->insert(hWnd);
+                }
             }
 
             return TRUE;
@@ -628,7 +674,8 @@ std::vector<HWND> GetCoreWindows() {
 void AdjustCoreWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy) {
     const Settings settings = GetSettings();
     const Placement placement = EffectivePlacement(hwnd, settings);
-    Wh_Log(L"Before: %dx%d %dx%d", *x, *y, *cx, *cy);
+    Wh_Log(L"Placement before hwnd=%p pid=%lu: %dx%d %dx%d", hwnd,
+           GetCurrentProcessId(), *x, *y, *cx, *cy);
 
     RECT rc{
         .left = *x,
@@ -644,6 +691,7 @@ void AdjustCoreWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy) {
 
     RECT srcMonitorWorkArea;
     if (!GetMonitorWorkArea(srcMonitor, &srcMonitorWorkArea)) {
+        Wh_Log(L"Placement hwnd=%p: source monitor work area unavailable", hwnd);
         return;
     }
 
@@ -673,7 +721,8 @@ void AdjustCoreWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy) {
     int horizontalDistanceFromScreenEdge = 0;
     int verticalDistanceFromScreenEdge = 0;
 
-    Wh_Log(L"Monitor %p->%p", srcMonitor, destMonitor);
+    Wh_Log(L"Placement hwnd=%p: monitor %p -> %p", hwnd, srcMonitor,
+           destMonitor);
 
     if (destMonitor != srcMonitor) {
         UINT destMonitorDpiX = 96;
@@ -682,6 +731,8 @@ void AdjustCoreWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy) {
                          &destMonitorDpiY);
 
         if (!GetMonitorWorkArea(destMonitor, &destMonitorWorkArea)) {
+            Wh_Log(L"Placement hwnd=%p: destination monitor work area unavailable",
+                   hwnd);
             return;
         }
 
@@ -754,7 +805,8 @@ void AdjustCoreWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy) {
             break;
     }
 
-    Wh_Log(L"After: %dx%d %dx%d", *x, *y, *cx, *cy);
+    Wh_Log(L"Placement after hwnd=%p pid=%lu: %dx%d %dx%d", hwnd,
+           GetCurrentProcessId(), *x, *y, *cx, *cy);
 }
 
 using CToastCenterExperienceManager_PositionView_t =
@@ -1023,11 +1075,11 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
         return original();
     }
 
-    Wh_Log(L"%08X %08X", (DWORD)(ULONG_PTR)hWnd, uFlags);
+    Wh_Log(L"Placement request hwnd=%p flags=%08X", hWnd, uFlags);
 
     // Skip if no size or empty size.
     if ((uFlags & SWP_NOSIZE) || cx == 0 || cy == 0) {
-        Wh_Log(L"Skipping");
+        Wh_Log(L"Placement hwnd=%p skipped: no size or empty size", hWnd);
         uFlags |= SWP_NOMOVE | SWP_NOSIZE;
     } else {
         if (uFlags & SWP_NOMOVE) {
@@ -1052,22 +1104,98 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
 
 namespace ShellExperienceHost {
 
+constexpr ULONGLONG kAvoidanceLogIntervalMs = 60'000;
+
+struct AvoidanceSkip {
+    std::wstring_view reason;
+    ULONGLONG lastLog;
+    unsigned checks;
+};
+
+// The window action reports on the owning UI thread. The monitor removes
+// the state after its synchronous window action returns.
+std::mutex g_avoidanceLogMutex;
+std::unordered_map<HWND, AvoidanceSkip> g_avoidanceSkips;
+
+unsigned CountAvoidanceSkip(HWND hwnd, std::wstring_view reason) {
+    std::lock_guard<std::mutex> lock(g_avoidanceLogMutex);
+    const ULONGLONG now = GetTickCount64();
+    auto& skip = g_avoidanceSkips[hwnd];
+    if (skip.reason != reason) {
+        skip = {reason, now, 0};
+        return 1;
+    }
+    ++skip.checks;
+    if (now - skip.lastLog < kAvoidanceLogIntervalMs) {
+        return 0;
+    }
+    const unsigned checks = skip.checks;
+    skip = {reason, now, 0};
+    return checks;
+}
+
+void ForgetAvoidanceSkip(HWND hwnd) {
+    std::lock_guard<std::mutex> lock(g_avoidanceLogMutex);
+    g_avoidanceSkips.erase(hwnd);
+}
+
+struct AvoidanceDistance {
+    double squared;
+    double threshold;
+};
+
+bool LogAvoidanceSkip(HWND hwnd,
+                      PCWSTR reason,
+                      std::optional<AvoidanceDistance> distance = std::nullopt) {
+    if (const unsigned checks = CountAvoidanceSkip(hwnd, reason)) {
+        if (distance) {
+            Wh_Log(L"Mouse avoidance hwnd=%p skipped: %s, distance=%.2f px, "
+                   L"threshold=%.2f px, checks=%u",
+                   hwnd, reason, std::sqrt(distance->squared),
+                   distance->threshold, checks);
+        } else {
+            Wh_Log(L"Mouse avoidance hwnd=%p skipped: %s, checks=%u", hwnd,
+                   reason, checks);
+        }
+    }
+    return false;
+}
+
+PCWSTR CornerName(Corner corner) {
+    constexpr PCWSTR names[] = {L"top-left", L"top-right", L"bottom-left",
+                                L"bottom-right"};
+    return names[static_cast<unsigned>(corner)];
+}
+
 bool TryAvoidMouse(HWND hwnd) {
     const Settings settings = GetSettings();
-    if (g_unloading || !IsWindowVisible(hwnd) || !IsCornerPlacement(settings)) {
-        return false;
+    if (g_unloading) {
+        return LogAvoidanceSkip(hwnd, L"mod disabling");
+    }
+    if (!IsWindowVisible(hwnd)) {
+        return LogAvoidanceSkip(hwnd, L"hidden");
+    }
+    if (!IsCornerPlacement(settings)) {
+        return LogAvoidanceSkip(hwnd, L"placement is not a corner");
     }
 
     POINT cursor{};
     RECT rc{};
-    if (!GetCursorPos(&cursor) || !GetWindowRect(hwnd, &rc) ||
-        IsRectEmpty(&rc)) {
-        return false;
+    if (!GetCursorPos(&cursor)) {
+        return LogAvoidanceSkip(hwnd, L"coordinate retrieval failure (GetCursorPos)");
+    }
+    if (!GetWindowRect(hwnd, &rc)) {
+        return LogAvoidanceSkip(hwnd, L"coordinate retrieval failure (GetWindowRect)");
+    }
+    if (IsRectEmpty(&rc)) {
+        return LogAvoidanceSkip(hwnd, L"empty window rectangle");
     }
     HMONITOR monitor = MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
-    if (!monitor ||
-        monitor != MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL)) {
-        return false;
+    if (!monitor) {
+        return LogAvoidanceSkip(hwnd, L"window is off-screen");
+    }
+    if (monitor != MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL)) {
+        return LogAvoidanceSkip(hwnd, L"different monitor");
     }
 
     UINT dpiX = 96, dpiY = 96;
@@ -1077,13 +1205,14 @@ bool TryAvoidMouse(HWND hwnd) {
                 std::clamp(cursor.x, rc.left, rc.right);
     double dy = static_cast<double>(cursor.y) -
                 std::clamp(cursor.y, rc.top, rc.bottom);
-    if (dx * dx + dy * dy > threshold * threshold) {
-        return false;
+    const AvoidanceDistance distance{dx * dx + dy * dy, threshold};
+    if (distance.squared > threshold * threshold) {
+        return LogAvoidanceSkip(hwnd, L"distance exceeded", distance);
     }
 
     RECT area{};
     if (!GetMonitorWorkArea(monitor, &area) || IsRectEmpty(&area)) {
-        return false;
+        return LogAvoidanceSkip(hwnd, L"monitor work area unavailable", distance);
     }
 
     HANDLE oldCorner = GetPropW(hwnd, kAvoidanceCornerProp);
@@ -1102,14 +1231,28 @@ bool TryAvoidMouse(HWND hwnd) {
                 ? area.bottom - height - marginY : area.top + marginY;
 
     if (x == rc.left && y == rc.top) {
-        return false;  // No physical room to move in the selected direction.
+        return LogAvoidanceSkip(hwnd, L"same destination", distance);
     }
+
+    auto logMove = [&](PCWSTR result, unsigned checks, DWORD error) {
+        Wh_Log(L"Mouse avoidance hwnd=%p %s, corner %s -> %s, "
+               L"position (%ld,%ld) -> (%d,%d), distance=%.2f px, "
+               L"threshold=%.2f px, checks=%u, error=%lu",
+               hwnd, result, CornerName(current), CornerName(next), rc.left,
+               rc.top, x, y, std::sqrt(distance.squared), distance.threshold,
+               checks, error);
+    };
+    auto logMoveFailure = [&](PCWSTR reason, DWORD error) {
+        if (const unsigned checks = CountAvoidanceSkip(hwnd, reason)) {
+            logMove(reason, checks, error);
+        }
+    };
 
     // Publish the corner first, so even a concurrent Windows placement request
     // uses the new corner. SetProp is shared by both hooked processes.
     HANDLE newCorner = EncodeEscapeMove(current, next);
     if (!SetPropW(hwnd, kAvoidanceCornerProp, newCorner)) {
-        Wh_Log(L"Mouse avoidance: SetProp failed for %p", hwnd);
+        logMoveFailure(L"move failed (SetPropW)", GetLastError());
         return false;
     }
 
@@ -1117,17 +1260,18 @@ bool TryAvoidMouse(HWND hwnd) {
     if (!SetWindowPos_Original(hwnd, nullptr, x, y, 0, 0,
                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                                SWP_NOOWNERZORDER)) {
+        const DWORD error = GetLastError();
         if (oldCorner) {
             SetPropW(hwnd, kAvoidanceCornerProp, oldCorner);
         } else {
             RemovePropW(hwnd, kAvoidanceCornerProp);
         }
-        Wh_Log(L"Mouse avoidance: SetWindowPos failed for %p", hwnd);
+        logMoveFailure(L"move failed (SetWindowPos)", error);
         return false;
     }
 
-    Wh_Log(L"Mouse avoidance: %p corner %u -> %u at (%d,%d)", hwnd,
-           static_cast<unsigned>(current), static_cast<unsigned>(next), x, y);
+    ForgetAvoidanceSkip(hwnd);
+    logMove(L"move succeeded", 1, ERROR_SUCCESS);
     return true;
 }
 
@@ -1197,6 +1341,9 @@ void RunWindowAction(HWND hwnd, WindowAction action) {
     DWORD processId = 0;
     DWORD threadId = GetWindowThreadProcessId(hwnd, &processId);
     if (!threadId || processId != GetCurrentProcessId()) {
+        if (action == WindowAction::avoidMouse) {
+            LogAvoidanceSkip(hwnd, L"dispatch target unavailable or in another process");
+        }
         return;
     }
     if (threadId == GetCurrentThreadId()) {
@@ -1210,7 +1357,11 @@ void RunWindowAction(HWND hwnd, WindowAction action) {
     HHOOK hook =
         SetWindowsHookExW(WH_CALLWNDPROC, WindowActionHook, nullptr, threadId);
     if (!hook) {
-        Wh_Log(L"Failed to dispatch window action for %p", hwnd);
+        if (action == WindowAction::avoidMouse) {
+            LogAvoidanceSkip(hwnd, L"dispatch hook registration failed");
+        } else {
+            Wh_Log(L"Failed to dispatch window action for %p", hwnd);
+        }
         return;
     }
     SendMessageW(hwnd, g_windowActionMessage, static_cast<WPARAM>(action), 0);
@@ -1231,6 +1382,20 @@ void CALLBACK MouseWindowEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     }
 }
 
+PCWSTR MouseWindowEventName(DWORD type) {
+    switch (type) {
+        case EVENT_OBJECT_SHOW:
+            return L"show";
+        case EVENT_OBJECT_HIDE:
+            return L"hide";
+        case EVENT_OBJECT_DESTROY:
+            return L"destroy";
+        case EVENT_OBJECT_NAMECHANGE:
+            return L"title change";
+    }
+    return L"unknown";
+}
+
 DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
     HANDLE stopEvent = static_cast<HANDLE>(stopEventParam);
     const int configuredIntervalMs = Wh_GetIntSetting(L"mousePollIntervalMs");
@@ -1239,34 +1404,76 @@ DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
                                      : kDefaultMousePollIntervalMs;
 
     const DWORD processId = GetCurrentProcessId();
+    const DWORD threadId = GetCurrentThreadId();
+    Wh_Log(L"Mouse monitoring started process=ShellExperienceHost.exe pid=%lu "
+           L"thread=%lu poll=%lu ms",
+           processId, threadId, pollIntervalMs);
+    auto logEnd = [&](PCWSTR reason, size_t monitored) {
+        Wh_Log(L"Mouse monitoring ended process=ShellExperienceHost.exe pid=%lu "
+               L"thread=%lu reason=%s monitored=%zu",
+               processId, threadId, reason, monitored);
+    };
+
     HWINEVENTHOOK visibilityHook = SetWinEventHook(
         EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, MouseWindowEventProc,
         processId, 0, WINEVENT_OUTOFCONTEXT);
     if (!visibilityHook) {
-        Wh_Log(L"Mouse avoidance: failed to hook window visibility events (%lu)",
-               GetLastError());
+        const DWORD error = GetLastError();
+        Wh_Log(L"Mouse monitoring visibility event hook failed error=%lu", error);
+        logEnd(L"visibility event hook registration failed", 0);
         return 0;
     }
+    Wh_Log(L"Mouse monitoring visibility event hook registered hook=%p",
+           visibilityHook);
     HWINEVENTHOOK nameHook = SetWinEventHook(
         EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr,
         MouseWindowEventProc, processId, 0, WINEVENT_OUTOFCONTEXT);
     if (!nameHook) {
-        Wh_Log(L"Mouse avoidance: failed to hook window name changes (%lu)",
-               GetLastError());
+        const DWORD error = GetLastError();
+        Wh_Log(L"Mouse monitoring title change event hook failed error=%lu", error);
         UnhookWinEvent(visibilityHook);
+        logEnd(L"title change event hook registration failed", 0);
         return 0;
     }
+    Wh_Log(L"Mouse monitoring title change event hook registered hook=%p",
+           nameHook);
 
+    // Retain candidates even if their title or visibility excludes them from
+    // polling, so a later destroy can be identified after the HWND is gone.
+    std::unordered_set<HWND> candidates;
     std::unordered_set<HWND> visibleTargets;
-    for (HWND hwnd : GetCoreWindows()) {
-        if (IsWindowVisible(hwnd)) {
+    for (HWND hwnd : GetCoreWindows(&candidates)) {
+        const bool visible = IsWindowVisible(hwnd);
+        if (visible) {
             visibleTargets.insert(hwnd);
         }
+        Wh_Log(L"Notification initial enumeration hwnd=%p %s monitored=%zu",
+               hwnd, visible ? L"detected (visible target title)"
+                             : L"ignored (hidden target title)",
+               visibleTargets.size());
     }
+    Wh_Log(L"Mouse monitoring initial enumeration finished candidates=%zu monitored=%zu",
+           candidates.size(), visibleTargets.size());
 
     ULONGLONG nextPoll = 0;
+    bool loggedIdleWait = false;
+    PCWSTR endReason = L"mod disabling";
+    auto getWaitEndReason = [](PCWSTR waitName, DWORD result) -> PCWSTR {
+        if (result == WAIT_OBJECT_0) {
+            return g_unloading ? L"mod disabling" : L"configuration changed";
+        }
+        const DWORD error = result == WAIT_FAILED ? GetLastError() : 0;
+        Wh_Log(L"Mouse monitoring %s wait ended result=%lu error=%lu",
+               waitName, result, error);
+        return L"wait failed";
+    };
     std::vector<MouseWindowEvent> events;
-    while (!g_unloading && WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
+    while (!g_unloading) {
+        DWORD stopResult = WaitForSingleObject(stopEvent, 0);
+        if (stopResult != WAIT_TIMEOUT) {
+            endReason = getWaitEndReason(L"stop event", stopResult);
+            break;
+        }
         // Check the first visible target immediately and preserve the deadline
         // across events while any targets remain visible.
         if (visibleTargets.empty()) {
@@ -1277,14 +1484,54 @@ DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
         // Process a snapshot so callbacks can append safely.
         events.swap(g_mouseWindowEvents);
         for (const auto& [hwnd, type] : events) {
-            if (type != EVENT_OBJECT_HIDE && type != EVENT_OBJECT_DESTROY &&
-                IsWindowVisible(hwnd) && GetAncestor(hwnd, GA_ROOT) == hwnd &&
-                IsTargetCoreWindow(hwnd)) {
-                visibleTargets.insert(hwnd);
-            } else if (visibleTargets.erase(hwnd) && visibleTargets.empty()) {
-                // The next event in this batch may show a new notification.
-                nextPoll = 0;
+            const bool canAdd = type != EVENT_OBJECT_HIDE &&
+                                type != EVENT_OBJECT_DESTROY;
+            const bool visible = canAdd && IsWindowVisible(hwnd);
+            const bool known = candidates.contains(hwnd);
+            const bool candidate = (!canAdd && known) ||
+                                   (GetAncestor(hwnd, GA_ROOT) == hwnd &&
+                                    IsNotificationCoreWindow(hwnd));
+            if (!candidate && !known) {
+                continue;
             }
+            if (type == EVENT_OBJECT_DESTROY) {
+                candidates.erase(hwnd);
+            } else {
+                candidates.insert(hwnd);
+            }
+
+            bool shouldMonitor = false;
+            PCWSTR reason;
+            if (!canAdd || !visible) {
+                reason = type == EVENT_OBJECT_DESTROY ? L"window destroyed"
+                                                       : L"window hidden";
+            } else if (!candidate) {
+                reason = L"no longer a top-level notification candidate";
+            } else {
+                const auto title = MatchNotificationTitle(hwnd);
+                shouldMonitor = title == NotificationTitle::target;
+                reason = NotificationTitleReason(title);
+            }
+
+            PCWSTR decision = L"ignored";
+            if (shouldMonitor) {
+                if (visibleTargets.insert(hwnd).second) {
+                    loggedIdleWait = false;
+                    decision = L"detected";
+                } else {
+                    decision = L"kept";
+                }
+            } else if (visibleTargets.erase(hwnd)) {
+                ForgetAvoidanceSkip(hwnd);
+                decision = L"removed";
+                if (visibleTargets.empty()) {
+                    // The next event in this batch may show a new notification.
+                    nextPoll = 0;
+                }
+            }
+            Wh_Log(L"Notification event=%s hwnd=%p %s (%s) monitored=%zu",
+                   MouseWindowEventName(type), hwnd, decision, reason,
+                   visibleTargets.size());
         }
         events.clear();
 
@@ -1297,7 +1544,12 @@ DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
                     RunWindowAction(*it, WindowAction::avoidMouse);
                     ++it;
                 } else {
+                    HWND hwnd = *it;
                     it = visibleTargets.erase(it);
+                    ForgetAvoidanceSkip(hwnd);
+                    Wh_Log(L"Notification event=poll hwnd=%p removed (window hidden) "
+                           L"monitored=%zu",
+                           hwnd, visibleTargets.size());
                 }
             }
             nextPoll = GetTickCount64() + pollIntervalMs;
@@ -1311,6 +1563,9 @@ DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
         if (!visibleTargets.empty()) {
             const ULONGLONG now = GetTickCount64();
             timeout = now < nextPoll ? static_cast<DWORD>(nextPoll - now) : 0;
+        } else if (!loggedIdleWait) {
+            Wh_Log(L"Mouse monitoring monitored=0, entering indefinite wait");
+            loggedIdleWait = true;
         }
         DWORD result = MsgWaitForMultipleObjectsEx(
             1, &stopEvent, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -1318,22 +1573,25 @@ DWORD WINAPI MouseMonitorThread(void* stopEventParam) {
             MSG msg{};
             if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
+                    endReason = L"WM_QUIT";
                     break;
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         } else if (result != WAIT_TIMEOUT) {
-            if (result == WAIT_FAILED) {
-                Wh_Log(L"Mouse avoidance: message wait failed (%lu)",
-                       GetLastError());
-            }
+            endReason = getWaitEndReason(L"message", result);
             break;
         }
     }
 
     UnhookWinEvent(nameHook);
     UnhookWinEvent(visibilityHook);
+    {
+        std::lock_guard<std::mutex> lock(g_avoidanceLogMutex);
+        g_avoidanceSkips.clear();
+    }
+    logEnd(endReason, visibleTargets.size());
     return 0;
 }
 
@@ -1375,7 +1633,7 @@ void StopMouseMonitor() {
 
 void ApplySettings() {
     for (HWND hCoreWnd : GetCoreWindows()) {
-        Wh_Log(L"Adjusting core window %08X", (DWORD)(ULONG_PTR)hCoreWnd);
+        Wh_Log(L"Applying settings to notification hwnd=%p", hCoreWnd);
         RunWindowAction(hCoreWnd, WindowAction::applySettings);
     }
 }
