@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              notifications-placement
 // @name            Customize Windows notifications placement
-// @description     Move notifications to another monitor or another corner of the screen
+// @description     Move notifications to another monitor or corner, make them click-through, and adjust their transparency
 // @version         1.3
 // @author          m417z
 // @github          https://github.com/m417z
@@ -30,6 +30,17 @@ Move notifications to another monitor or another corner of the screen.
 Only Windows 10 64-bit and Windows 11 are supported.
 
 ![Screenshot](https://i.imgur.com/4PxMvLg.png)
+
+## Click-through and transparency
+
+In the mod's **Settings** tab, enable **Click through** to send clicks to the
+app behind the notification and disable notification buttons and dragging.
+It is off by default.
+
+Set **Notification transparency (%)** from 0 (normal appearance, the default)
+to 100 (fully hidden). This applies to the entire notification. Even at 100%,
+the notification receives clicks if **Click through** is off. Changes apply to
+notifications already on screen when you save the settings.
 
 ## Selecting a monitor
 
@@ -118,6 +129,14 @@ number when both are configured.
   - fromRight: From right
   - fromTop: From top
   - fromBottom: From bottom
+- clickThrough: false
+  $name: Click through
+  $description: Pass clicks to the app behind notifications and disable notification buttons and dragging.
+- notificationTransparency: 0
+  $name: Notification transparency (%)
+  $description: Set the transparency of the entire notification from 0 (normal) to 100 (hidden). Click through controls whether it receives clicks.
+  $min: 0
+  $max: 100
 */
 // ==/WindhawkModSettings==
 
@@ -133,6 +152,7 @@ number when both are configured.
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/base.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -173,6 +193,8 @@ struct {
     VerticalPlacement verticalPlacement;
     int verticalDistanceFromScreenEdge;
     AnimationDirection animationDirection;
+    std::atomic<bool> clickThrough;
+    std::atomic<int> notificationTransparency;
 } g_settings;
 
 enum class Target {
@@ -480,6 +502,89 @@ std::vector<HWND> GetCoreWindows() {
     return hWnds;
 }
 
+bool SetToastWindowExStyle(HWND hWnd, LONG style) {
+    SetLastError(ERROR_SUCCESS);
+    LONG previousStyle = SetWindowLong(hWnd, GWL_EXSTYLE, style);
+    if (!previousStyle) {
+        DWORD error = GetLastError();
+        if (error != ERROR_SUCCESS) {
+            Wh_Log(L"Failed to set toast window style: %lu", error);
+            return false;
+        }
+    }
+
+    if ((previousStyle & WS_EX_LAYERED) && !(style & WS_EX_LAYERED)) {
+        RedrawWindow(hWnd, nullptr, nullptr,
+                     RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+    return true;
+}
+
+// Keep track of only the bits added by the mod, for the lifetime of this HWND.
+void UpdateToastClickThrough(HWND hWnd) {
+    constexpr LONG kClickThroughStyles = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    constexpr WCHAR kAddedStylesProp[] = L"Windhawk_ToastClickThrough_" WH_MOD_ID;
+
+    bool clickThrough = !g_unloading && g_settings.clickThrough;
+    auto addedStyles = static_cast<LONG>(reinterpret_cast<ULONG_PTR>(
+        GetProp(hWnd, kAddedStylesProp)));
+    if (!clickThrough && !addedStyles) {
+        return;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    LONG style = GetWindowLong(hWnd, GWL_EXSTYLE);
+    if (style == 0 && GetLastError() != ERROR_SUCCESS) {
+        Wh_Log(L"Failed to read toast window style: %lu", GetLastError());
+        return;
+    }
+
+    if (!clickThrough) {
+        if (!(style & addedStyles) ||
+            SetToastWindowExStyle(hWnd, style & ~addedStyles)) {
+            RemoveProp(hWnd, kAddedStylesProp);
+        }
+        return;
+    }
+
+    LONG missingStyles = kClickThroughStyles & ~style;
+    if (!missingStyles) {
+        return;
+    }
+
+    if (!SetProp(hWnd, kAddedStylesProp,
+                 reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(
+                     addedStyles | missingStyles)))) {
+        Wh_Log(L"Failed to track toast window styles: %lu", GetLastError());
+        return;
+    }
+
+    if (SetToastWindowExStyle(hWnd, style | missingStyles)) {
+        // Initialize newly layered windows at full Win32 alpha. XAML controls
+        // the visual opacity independently.
+        if (!(missingStyles & WS_EX_LAYERED) ||
+            SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA)) {
+            if (GetCapture() == hWnd) {
+                ReleaseCapture();
+            }
+            return;
+        }
+
+        Wh_Log(L"Failed to initialize toast window layering: %lu",
+               GetLastError());
+        if (!SetToastWindowExStyle(hWnd, style)) {
+            return;
+        }
+    }
+
+    if (addedStyles) {
+        SetProp(hWnd, kAddedStylesProp,
+                reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(addedStyles)));
+    } else {
+        RemoveProp(hWnd, kAddedStylesProp);
+    }
+}
+
 void AdjustCoreWindowPos(int* x, int* y, int* cx, int* cy) {
     Wh_Log(L"Before: %dx%d %dx%d", *x, *y, *cx, *cy);
 
@@ -725,6 +830,58 @@ bool FindToastCenterElements(FrameworkElement* toastCenterView,
 
     *toastCenterGrid = child;
     return true;
+}
+
+struct ToastGridOpacity {
+    winrt::weak_ref<FrameworkElement> grid;
+    double opacity;
+    winrt::Windows::Foundation::IInspectable localValue;
+};
+
+// Only accessed on the toast UI thread, like the original vertical alignment.
+std::optional<ToastGridOpacity> g_originalToastGridOpacity;
+
+void UpdateToastOpacitySafe(FrameworkElement const& grid) {
+    try {
+        int transparency =
+            g_unloading ? 0 : g_settings.notificationTransparency.load();
+
+        if (g_originalToastGridOpacity) {
+            auto previousGrid = g_originalToastGridOpacity->grid.get();
+            if (!transparency || (grid && previousGrid != grid)) {
+                if (previousGrid) {
+                    auto property = UIElement::OpacityProperty();
+                    const auto& localValue =
+                        g_originalToastGridOpacity->localValue;
+                    if (localValue == DependencyProperty::UnsetValue()) {
+                        previousGrid.ClearValue(property);
+                    } else {
+                        previousGrid.SetValue(property, localValue);
+                    }
+                }
+                g_originalToastGridOpacity.reset();
+            }
+        }
+
+        if (!transparency || !grid) {
+            return;
+        }
+
+        if (!g_originalToastGridOpacity) {
+            g_originalToastGridOpacity = ToastGridOpacity{
+                winrt::make_weak(grid), grid.Opacity(),
+                grid.ReadLocalValue(UIElement::OpacityProperty())};
+        }
+
+        double opacity = g_originalToastGridOpacity->opacity *
+                         (1.0 - transparency / 100.0);
+        if (grid.Opacity() != opacity) {
+            grid.Opacity(opacity);
+        }
+    } catch (...) {
+        Wh_Log(L"Failed to update toast opacity: %08X",
+               winrt::to_hresult().value);
+    }
 }
 
 bool IsToastViewName(std::wstring_view name) {
@@ -1063,6 +1220,7 @@ void UpdateToastStyle() {
 
     g_toastThreadId = GetCurrentThreadId();
 
+    UpdateToastOpacitySafe(toastCenterGrid);
     ApplyVerticalAlignment(toastCenterView);
     RemoveLegacyRotation(toastCenterGrid);
 
@@ -1086,6 +1244,11 @@ void UpdateToastStyle() {
 }
 
 void UpdateToastStyleSafe() {
+    if (g_unloading || !g_settings.notificationTransparency) {
+        // Restore the saved grid even if it is no longer in the visual tree.
+        UpdateToastOpacitySafe(nullptr);
+    }
+
     try {
         UpdateToastStyle();
     } catch (...) {
@@ -1108,7 +1271,8 @@ int32_t WINAPI VisualStateManager_GoToState_Hook(void* pThis,
     // A toast's transitions are created when it's first shown, right before
     // they start, so the toast's style is also applied here.
     const auto& state = *reinterpret_cast<const winrt::hstring*>(&stateName);
-    if (useTransitions && control && IsSlideState(state)) {
+    bool appearing = state == L"Appearing";
+    if (control && (appearing || (useTransitions && IsSlideState(state)))) {
         try {
             winrt::Windows::Foundation::IInspectable object{nullptr};
             winrt::copy_from_abi(object, control);
@@ -1119,8 +1283,24 @@ int32_t WINAPI VisualStateManager_GoToState_Hook(void* pThis,
                         .try_as<FrameworkElement>();
                 if (toastCenterGrid &&
                     toastCenterGrid.Name() == L"ToastCenterGrid") {
-                    ApplyToastViewStyle(toastView,
-                                        toastCenterGrid.FlowDirection());
+                    // Explorer can position the toast from another process.
+                    // Apply click-through on the owning thread as it appears.
+                    if (appearing && !g_unloading && g_settings.clickThrough) {
+                        EnumThreadWindows(
+                            GetCurrentThreadId(),
+                            [](HWND hWnd, LPARAM) -> BOOL {
+                                if (IsTargetCoreWindow(hWnd)) {
+                                    UpdateToastClickThrough(hWnd);
+                                }
+                                return TRUE;
+                            },
+                            0);
+                    }
+                    UpdateToastOpacitySafe(toastCenterGrid);
+                    if (useTransitions) {
+                        ApplyToastViewStyle(toastView,
+                                            toastCenterGrid.FlowDirection());
+                    }
                 }
             }
         } catch (...) {
@@ -1200,6 +1380,13 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
 
     Wh_Log(L"%08X %08X", (DWORD)(ULONG_PTR)hWnd, uFlags);
 
+    bool onToastThread = g_target == Target::ShellExperienceHost &&
+                         GetWindowThreadProcessId(hWnd, nullptr) ==
+                             GetCurrentThreadId();
+    if (onToastThread) {
+        UpdateToastClickThrough(hWnd);
+    }
+
     RECT rc{};
     GetWindowRect(hWnd, &rc);
 
@@ -1221,8 +1408,7 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
     BOOL ret =
         SetWindowPos_Original(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
 
-    if (g_target == Target::ShellExperienceHost &&
-        GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId()) {
+    if (onToastThread) {
         UpdateToastStyleSafe();
     }
 
@@ -1303,7 +1489,12 @@ void ApplySettings() {
                               SWP_NOZORDER | SWP_NOACTIVATE);
 
         RunFromWindowThread(
-            hCoreWnd, [](PVOID) { UpdateToastStyleSafe(); }, nullptr);
+            hCoreWnd,
+            [](PVOID parameter) {
+                UpdateToastClickThrough(static_cast<HWND>(parameter));
+                UpdateToastStyleSafe();
+            },
+            hCoreWnd);
     }
 }
 
@@ -1375,6 +1566,10 @@ void LoadSettings() {
         g_settings.animationDirection = AnimationDirection::fromBottom;
     }
     Wh_FreeStringSetting(animationDirection);
+
+    g_settings.clickThrough = Wh_GetIntSetting(L"clickThrough") != 0;
+    g_settings.notificationTransparency =
+        std::clamp(Wh_GetIntSetting(L"notificationTransparency"), 0, 100);
 }
 
 BOOL Wh_ModInit() {
