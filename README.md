@@ -14,13 +14,13 @@ Requires Windhawk on x86-64 Windows 10 or Windows 11.
 
 ## Configure
 
-In the mod’s **Settings** tab, choose a monitor and set the horizontal and vertical placement. Set **Monitor** to `0` to use the monitor under the cursor. Choosing **Center** on either axis disables mouse avoidance. The mod’s **Details** tab documents how to select a monitor by its interface name.
+In the mod’s **Settings** tab, choose a monitor and set the horizontal and vertical placement. Set **Monitor** to `0` to use the monitor under the cursor or `-1` to use the primary monitor. Choosing **Center** on either axis disables mouse avoidance. The mod’s **Details** tab documents how to select a monitor by its interface name.
 
 **Mouse avoidance distance** defaults to 48 device-independent pixels (DIP). The distance scales with the notification monitor’s DPI, so 48 DIP is 48 screen pixels at 100% scaling and 72 at 150%. A value of `0` triggers avoidance only when the cursor is inside or on the edge of the window rectangle. Negative values are treated as `0`.
 
 **Mouse polling interval (ms)** sets the time between mouse avoidance checks while notifications are displayed. It defaults to 300 ms. Values of `0` or less use 300 ms. Changes take effect when you save the settings.
 
-**Notification display and dismissal animation direction** defaults to **Automatic**. Notifications enter from and dismiss to the edge on their current side, including after mouse avoidance. Horizontally centered notifications use the top edge when placed at the bottom and the bottom edge at other vertical placements. A manually selected edge applies to both animations wherever the notification is placed.
+**Notification display and dismissal animation direction** defaults to **Automatic**. Notifications enter from and dismiss to the edge on their current side, including after mouse avoidance. Horizontally centered notifications use the bottom edge when placed at the bottom and the top edge at other vertical placements. A manually selected edge applies to both animations wherever the notification is placed.
 
 ## Credits and license
 
