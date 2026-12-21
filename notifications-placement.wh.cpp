@@ -1306,18 +1306,25 @@ void UpdateToastStyleSafe(HWND hwnd) {
 
 // ICoreWindowInterop is declared in the Windows SDK's CoreWindow.h, which
 // Windhawk's MinGW headers do not provide.
-struct __declspec(uuid("45D64A29-A63E-4CB6-B498-5781D298CB4F"))
-    CoreWindowInterop : IUnknown {
+struct CoreWindowInterop : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE get_WindowHandle(HWND* hwnd) = 0;
     virtual HRESULT STDMETHODCALLTYPE put_MessageHandled(boolean value) = 0;
 };
 
 HWND GetCurrentCoreWindowHandle() {
+    constexpr IID kCoreWindowInteropIid = {
+        0x45d64a29, 0xa63e, 0x4cb6,
+        {0xb4, 0x98, 0x57, 0x81, 0xd2, 0x98, 0xcb, 0x4f}};
+
     using winrt::Windows::UI::Core::CoreWindow;
     auto coreWindow = CoreWindow::GetForCurrentThread();
-    auto interop = coreWindow.try_as<CoreWindowInterop>();
+    auto* coreWindowAbi = static_cast<IUnknown*>(winrt::get_abi(coreWindow));
+    winrt::com_ptr<CoreWindowInterop> interop;
     HWND hwnd = nullptr;
-    if (interop && SUCCEEDED(interop->get_WindowHandle(&hwnd))) {
+    if (coreWindowAbi &&
+        SUCCEEDED(coreWindowAbi->QueryInterface(
+            kCoreWindowInteropIid, interop.put_void())) &&
+        SUCCEEDED(interop->get_WindowHandle(&hwnd))) {
         return hwnd;
     }
     return nullptr;
