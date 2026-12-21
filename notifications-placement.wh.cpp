@@ -135,8 +135,8 @@ number when both are configured.
 - notificationTransparency: 0
   $name: Notification transparency (%)
   $description: Set the transparency of the entire notification from 0 (normal) to 100 (hidden). Click through controls whether it receives clicks.
-  $min: 0
-  $max: 100
+  #! $min: 0
+  #! $max: 100
 */
 // ==/WindhawkModSettings==
 
