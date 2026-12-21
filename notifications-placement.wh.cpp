@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              notifications-placement
 // @name            Customize Windows notifications placement
-// @description     Move notifications to another monitor or another corner of the screen
+// @description     Choose where notifications appear and move them away from the mouse
 // @version         1.3
 // @author          m417z
 // @github          https://github.com/m417z
@@ -10,7 +10,7 @@
 // @include         explorer.exe
 // @include         ShellExperienceHost.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lshcore
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lshcore -lcomctl32
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0.
@@ -30,6 +30,20 @@ Move notifications to another monitor or another corner of the screen.
 Only Windows 10 64-bit and Windows 11 are supported.
 
 ![Screenshot](https://i.imgur.com/4PxMvLg.png)
+
+## Mouse avoidance
+
+While notifications are displayed, the mod checks the cursor every 100 ms by
+default. When the cursor is on the same monitor and within 300 DIP of a
+notification body, the whole stack moves to the adjacent corner with more
+clearance. At 150% scaling, 300 DIP is 450 pixels. The window keeps its new
+corner for subsequent notifications until a placement setting changes.
+
+Set **Mouse avoidance distance (DIP)** to 0 to move only when the cursor
+overlaps a notification body. Negative distances are treated as 0.
+**Mouse polling interval (ms)** uses 100 ms for values of 0 or less. Both
+settings apply when saved. Choosing **Center** on either axis disables mouse
+avoidance.
 
 ## Selecting a monitor
 
@@ -110,6 +124,12 @@ number when both are configured.
   - center: Center
 - verticalDistanceFromScreenEdge: 0
   $name: Distance from the bottom/top side of the screen
+- mouseAvoidanceDistance: 300
+  $name: Mouse avoidance distance (DIP)
+  $description: Distance from the notification body. Zero checks for overlap.
+- mousePollIntervalMs: 100
+  $name: Mouse polling interval (ms)
+  $description: Time between checks while notifications are displayed. Values of zero or less use 100 ms.
 - animationDirection: automatic
   $name: Notification appearance animation direction
   $options:
@@ -122,23 +142,34 @@ number when both are configured.
 // ==/WindhawkModSettings==
 
 #include <windhawk_utils.h>
+#include <commctrl.h>
 
 #undef GetCurrentTime
 
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Input.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/base.h>
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace winrt::Windows::UI::Xaml;
@@ -165,15 +196,69 @@ enum class AnimationDirection {
     fromBottom,
 };
 
-struct {
+constexpr DWORD kDefaultMousePollIntervalMs = 100;
+
+struct Settings {
     int monitor;
-    WindhawkUtils::StringSetting monitorInterfaceName;
+    std::wstring monitorInterfaceName;
     HorizontalPlacement horizontalPlacement;
     int horizontalDistanceFromScreenEdge;
     VerticalPlacement verticalPlacement;
     int verticalDistanceFromScreenEdge;
     AnimationDirection animationDirection;
-} g_settings;
+    int mouseAvoidanceDistance;
+    DWORD mousePollIntervalMs;
+};
+
+Settings g_settings{};
+std::mutex g_settingsMutex;
+
+Settings GetSettings() {
+    std::lock_guard lock(g_settingsMutex);
+    return g_settings;
+}
+
+bool IsCornerPlacement(const Settings& settings) {
+    return settings.horizontalPlacement != HorizontalPlacement::center &&
+           settings.verticalPlacement != VerticalPlacement::center;
+}
+
+struct Placement {
+    HorizontalPlacement horizontal;
+    VerticalPlacement vertical;
+};
+
+// Explorer and ShellExperienceHost position the same HWND. Store the corner
+// on that window so both processes use it for subsequent placement requests.
+constexpr WCHAR kAvoidanceCornerProp[] =
+    L"Windhawk.notifications-placement-fork.MouseAvoidanceCorner.v3";
+
+HANDLE EncodeCorner(Placement placement) {
+    unsigned bits =
+        (placement.horizontal == HorizontalPlacement::right ? 1u : 0u) |
+        (placement.vertical == VerticalPlacement::bottom ? 2u : 0u);
+    return reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(bits + 1));
+}
+
+Placement EffectivePlacement(HWND hwnd, const Settings& settings) {
+    if (g_unloading) {
+        return {HorizontalPlacement::right, VerticalPlacement::bottom};
+    }
+
+    if (hwnd && IsCornerPlacement(settings)) {
+        auto value =
+            reinterpret_cast<ULONG_PTR>(GetPropW(hwnd, kAvoidanceCornerProp));
+        if (value >= 1 && value <= 4) {
+            unsigned bits = static_cast<unsigned>(value - 1);
+            return {bits & 1u ? HorizontalPlacement::right
+                              : HorizontalPlacement::left,
+                    bits & 2u ? VerticalPlacement::bottom
+                              : VerticalPlacement::top};
+        }
+    }
+
+    return {settings.horizontalPlacement, settings.verticalPlacement};
+}
 
 enum class Target {
     Explorer,
@@ -184,8 +269,9 @@ Target g_target;
 
 thread_local bool g_inCToastCenterExperienceManager_PositionView;
 
-// Only accessed on the thread of the notification window.
-std::optional<VerticalAlignment> g_originalToastCenterViewAlignment;
+thread_local HWND g_toastWindow;
+thread_local winrt::weak_ref<FrameworkElement> g_alignedToastCenterView;
+thread_local std::optional<VerticalAlignment> g_originalToastCenterViewAlignment;
 
 WINUSERAPI UINT WINAPI GetDpiForWindow(HWND hwnd);
 typedef enum MONITOR_DPI_TYPE {
@@ -480,7 +566,54 @@ std::vector<HWND> GetCoreWindows() {
     return hWnds;
 }
 
-void AdjustCoreWindowPos(int* x, int* y, int* cx, int* cy) {
+POINT PositionInWorkArea(const RECT& workArea,
+                        int width,
+                        int height,
+                        Placement placement,
+                        const Settings& settings,
+                        UINT dpiX,
+                        UINT dpiY) {
+    const bool unloading = g_unloading;
+    const int marginX = unloading ? 0 : MulDiv(
+        settings.horizontalDistanceFromScreenEdge, dpiX, 96);
+    const int marginY = unloading ? 0 : MulDiv(
+        settings.verticalDistanceFromScreenEdge, dpiY, 96);
+    POINT position{};
+    switch (placement.horizontal) {
+        case HorizontalPlacement::right:
+            position.x = workArea.right - width - marginX;
+            break;
+
+        case HorizontalPlacement::left:
+            position.x = workArea.left + marginX;
+            break;
+
+        case HorizontalPlacement::center:
+            position.x = workArea.left +
+                         (workArea.right - workArea.left - width) / 2 + marginX;
+            break;
+    }
+
+    switch (placement.vertical) {
+        case VerticalPlacement::bottom:
+            position.y = workArea.bottom - height - marginY;
+            break;
+
+        case VerticalPlacement::top:
+            position.y = workArea.top + marginY;
+            break;
+
+        case VerticalPlacement::center:
+            position.y = workArea.top +
+                         (workArea.bottom - workArea.top - height) / 2 + marginY;
+            break;
+    }
+
+    return position;
+}
+
+void AdjustCoreWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy) {
+    const Settings settings = GetSettings();
     Wh_Log(L"Before: %dx%d %dx%d", *x, *y, *cx, *cy);
 
     RECT rc{
@@ -503,15 +636,16 @@ void AdjustCoreWindowPos(int* x, int* y, int* cx, int* cy) {
     HMONITOR destMonitor = nullptr;
 
     if (!g_unloading) {
-        if (*g_settings.monitorInterfaceName.get()) {
+        if (!settings.monitorInterfaceName.empty()) {
             destMonitor = GetMonitorByInterfaceNameSubstr(
-                g_settings.monitorInterfaceName.get());
-        } else if (g_settings.monitor == 0) {
+                settings.monitorInterfaceName.c_str());
+        } else if (settings.monitor == 0) {
             POINT pt;
-            GetCursorPos(&pt);
-            destMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        } else if (g_settings.monitor >= 1) {
-            destMonitor = GetMonitorById(g_settings.monitor - 1);
+            if (GetCursorPos(&pt)) {
+                destMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            }
+        } else if (settings.monitor >= 1) {
+            destMonitor = GetMonitorById(settings.monitor - 1);
         }
     }
 
@@ -523,14 +657,12 @@ void AdjustCoreWindowPos(int* x, int* y, int* cx, int* cy) {
     }
 
     RECT destMonitorWorkArea;
-    int horizontalDistanceFromScreenEdge = 0;
-    int verticalDistanceFromScreenEdge = 0;
+    UINT destMonitorDpiX = srcMonitorDpiX;
+    UINT destMonitorDpiY = srcMonitorDpiY;
 
     Wh_Log(L"Monitor %p->%p", srcMonitor, destMonitor);
 
     if (destMonitor != srcMonitor) {
-        UINT destMonitorDpiX = 96;
-        UINT destMonitorDpiY = 96;
         GetDpiForMonitor(destMonitor, MDT_DEFAULT, &destMonitorDpiX,
                          &destMonitorDpiY);
 
@@ -551,63 +683,15 @@ void AdjustCoreWindowPos(int* x, int* y, int* cx, int* cy) {
             *y + *cy > destMonitorWorkArea.bottom) {
             *cy = destMonitorWorkArea.bottom - destMonitorWorkArea.top;
         }
-
-        if (!g_unloading) {
-            horizontalDistanceFromScreenEdge =
-                MulDiv(g_settings.horizontalDistanceFromScreenEdge,
-                       destMonitorDpiX, 96);
-            verticalDistanceFromScreenEdge = MulDiv(
-                g_settings.verticalDistanceFromScreenEdge, destMonitorDpiY, 96);
-        }
     } else {
-        CopyRect(&destMonitorWorkArea, &srcMonitorWorkArea);
-
-        if (!g_unloading) {
-            horizontalDistanceFromScreenEdge =
-                MulDiv(g_settings.horizontalDistanceFromScreenEdge,
-                       srcMonitorDpiX, 96);
-            verticalDistanceFromScreenEdge = MulDiv(
-                g_settings.verticalDistanceFromScreenEdge, srcMonitorDpiY, 96);
-        }
+        destMonitorWorkArea = srcMonitorWorkArea;
     }
 
-    switch (g_unloading ? HorizontalPlacement::right
-                        : g_settings.horizontalPlacement) {
-        case HorizontalPlacement::right:
-            *x = destMonitorWorkArea.right - *cx -
-                 horizontalDistanceFromScreenEdge;
-            break;
-
-        case HorizontalPlacement::left:
-            *x = destMonitorWorkArea.left + horizontalDistanceFromScreenEdge;
-            break;
-
-        case HorizontalPlacement::center:
-            *x = destMonitorWorkArea.left +
-                 (destMonitorWorkArea.right - destMonitorWorkArea.left - *cx) /
-                     2 +
-                 horizontalDistanceFromScreenEdge;
-            break;
-    }
-
-    switch (g_unloading ? VerticalPlacement::bottom
-                        : g_settings.verticalPlacement) {
-        case VerticalPlacement::bottom:
-            *y = destMonitorWorkArea.bottom - *cy -
-                 verticalDistanceFromScreenEdge;
-            break;
-
-        case VerticalPlacement::top:
-            *y = destMonitorWorkArea.top + verticalDistanceFromScreenEdge;
-            break;
-
-        case VerticalPlacement::center:
-            *y = destMonitorWorkArea.top +
-                 (destMonitorWorkArea.bottom - destMonitorWorkArea.top - *cy) /
-                     2 +
-                 verticalDistanceFromScreenEdge;
-            break;
-    }
+    POINT position = PositionInWorkArea(destMonitorWorkArea, *cx, *cy,
+                                        EffectivePlacement(hwnd, settings),
+                                        settings, destMonitorDpiX, destMonitorDpiY);
+    *x = position.x;
+    *y = position.y;
 
     Wh_Log(L"After: %dx%d %dx%d", *x, *y, *cx, *cy);
 }
@@ -634,17 +718,19 @@ HMONITOR WINAPI MonitorFromPoint_Hook(POINT pt, DWORD dwFlags) {
     if (g_inCToastCenterExperienceManager_PositionView && !g_unloading &&
         pt.x == 0 && pt.y == 0) {
         HMONITOR monitor = nullptr;
+        const Settings settings = GetSettings();
 
-        if (*g_settings.monitorInterfaceName.get()) {
+        if (!settings.monitorInterfaceName.empty()) {
             monitor = GetMonitorByInterfaceNameSubstr(
-                g_settings.monitorInterfaceName.get());
-        } else if (g_settings.monitor == 0) {
+                settings.monitorInterfaceName.c_str());
+        } else if (settings.monitor == 0) {
             POINT cursorPt;
-            GetCursorPos(&cursorPt);
-            monitor =
-                MonitorFromPoint_Original(cursorPt, MONITOR_DEFAULTTONEAREST);
-        } else if (g_settings.monitor >= 1) {
-            monitor = GetMonitorById(g_settings.monitor - 1);
+            if (GetCursorPos(&cursorPt)) {
+                monitor =
+                    MonitorFromPoint_Original(cursorPt, MONITOR_DEFAULTTONEAREST);
+            }
+        } else if (settings.monitor >= 1) {
+            monitor = GetMonitorById(settings.monitor - 1);
         }
 
         if (monitor) {
@@ -656,16 +742,17 @@ HMONITOR WINAPI MonitorFromPoint_Hook(POINT pt, DWORD dwFlags) {
 }
 
 // Returns the toast animation direction, or nullopt for the Windows default.
-std::optional<AnimationDirection> GetAnimationDirection() {
+std::optional<AnimationDirection> GetAnimationDirection(const Settings& settings,
+                                                        Placement placement) {
     if (g_unloading) {
         return std::nullopt;
     }
 
-    if (g_settings.animationDirection != AnimationDirection::automatic) {
-        return g_settings.animationDirection;
+    if (settings.animationDirection != AnimationDirection::automatic) {
+        return settings.animationDirection;
     }
 
-    switch (g_settings.horizontalPlacement) {
+    switch (placement.horizontal) {
         case HorizontalPlacement::right:
             return AnimationDirection::fromRight;
 
@@ -676,16 +763,21 @@ std::optional<AnimationDirection> GetAnimationDirection() {
             break;
     }
 
-    return g_settings.verticalPlacement == VerticalPlacement::bottom
+    return placement.vertical == VerticalPlacement::bottom
                ? AnimationDirection::fromBottom
                : AnimationDirection::fromTop;
 }
 
 // The axis of the toast slide animations, and the sign of their values.
-void GetSlideAxis(bool* vertical, double* sign) {
-    std::optional<AnimationDirection> direction = GetAnimationDirection();
-    *vertical = direction == AnimationDirection::fromTop ||
-                direction == AnimationDirection::fromBottom;
+bool IsVerticalSlide(std::optional<AnimationDirection> direction) {
+    return direction == AnimationDirection::fromTop ||
+           direction == AnimationDirection::fromBottom;
+}
+
+void GetSlideAxis(std::optional<AnimationDirection> direction,
+                  bool* vertical,
+                  double* sign) {
+    *vertical = IsVerticalSlide(direction);
     *sign = direction == AnimationDirection::fromTop ? -1 : 1;
 }
 
@@ -827,26 +919,27 @@ void ApplySlideAxis(FrameworkElement mainGrid, bool vertical, double sign) {
 // Windows bottom-aligns the toasts in a window that's taller than them, with a
 // larger gap above them. Aligning them to the placement keeps the native
 // distance from the screen edge.
-void ApplyVerticalAlignment(FrameworkElement toastCenterView) {
-    if (!g_originalToastCenterViewAlignment) {
+VerticalAlignment ToastVerticalAlignment(VerticalPlacement placement) {
+    switch (placement) {
+        case VerticalPlacement::bottom:
+            return g_originalToastCenterViewAlignment.value_or(
+                VerticalAlignment::Bottom);
+        case VerticalPlacement::top:
+            return VerticalAlignment::Top;
+        case VerticalPlacement::center:
+            return VerticalAlignment::Center;
+    }
+    return VerticalAlignment::Bottom;
+}
+
+void ApplyVerticalAlignment(FrameworkElement toastCenterView,
+                            VerticalPlacement placement) {
+    if (g_alignedToastCenterView.get() != toastCenterView) {
+        g_alignedToastCenterView = winrt::make_weak(toastCenterView);
         g_originalToastCenterViewAlignment = toastCenterView.VerticalAlignment();
     }
 
-    VerticalAlignment alignment = *g_originalToastCenterViewAlignment;
-    if (!g_unloading) {
-        switch (g_settings.verticalPlacement) {
-            case VerticalPlacement::bottom:
-                break;
-
-            case VerticalPlacement::top:
-                alignment = VerticalAlignment::Top;
-                break;
-
-            case VerticalPlacement::center:
-                alignment = VerticalAlignment::Center;
-                break;
-        }
-    }
+    VerticalAlignment alignment = ToastVerticalAlignment(placement);
 
     if (toastCenterView.VerticalAlignment() != alignment) {
         toastCenterView.VerticalAlignment(alignment);
@@ -875,19 +968,19 @@ void SetFlowDirection(FrameworkElement element,
 // its storyboard is scaled back, so that the toast follows the pointer.
 constexpr float kVerticalDragScale = 2;
 
-std::atomic<DWORD> g_toastThreadId;
 std::atomic<bool> g_toastDragHooked;
 
 bool IsVerticalDragOnToastThread(bool* fromTop) {
-    DWORD toastThreadId = g_toastThreadId;
-    if (!toastThreadId || toastThreadId != GetCurrentThreadId()) {
+    if (g_unloading || !g_toastWindow ||
+        GetWindowThreadProcessId(g_toastWindow, nullptr) != GetCurrentThreadId()) {
         return false;
     }
 
-    std::optional<AnimationDirection> direction = GetAnimationDirection();
+    const Settings settings = GetSettings();
+    auto direction = GetAnimationDirection(
+        settings, EffectivePlacement(g_toastWindow, settings));
     *fromTop = direction == AnimationDirection::fromTop;
-    return direction == AnimationDirection::fromTop ||
-           direction == AnimationDirection::fromBottom;
+    return IsVerticalSlide(direction);
 }
 
 using ManipulationDeltaRoutedEventArgs_get_Cumulative_t =
@@ -1001,7 +1094,8 @@ void HookToastDrag() {
 // direction. To slide in from the top or bottom, the slide animations are moved
 // to the Y axis.
 void ApplyToastViewStyle(FrameworkElement toastView,
-                         FlowDirection systemFlowDirection) {
+                         FlowDirection systemFlowDirection,
+                         std::optional<AnimationDirection> direction) {
     FrameworkElement mainGrid = FindChildByName(toastView, L"MainGrid");
     if (!mainGrid) {
         return;
@@ -1009,7 +1103,7 @@ void ApplyToastViewStyle(FrameworkElement toastView,
 
     bool verticalSlide;
     double slideSign;
-    GetSlideAxis(&verticalSlide, &slideSign);
+    GetSlideAxis(direction, &verticalSlide, &slideSign);
     ApplySlideAxis(mainGrid, verticalSlide, slideSign);
 
     // Older Windows 11 versions have both RevealGrid and RevealGrid2
@@ -1028,8 +1122,6 @@ void ApplyToastViewStyle(FrameworkElement toastView,
                toastView.Name().c_str());
         return;
     }
-
-    std::optional<AnimationDirection> direction = GetAnimationDirection();
 
     std::optional<FlowDirection> toastViewFlowDirection;
     if (direction == AnimationDirection::fromLeft) {
@@ -1053,7 +1145,7 @@ void ApplyToastViewStyle(FrameworkElement toastView,
     }
 }
 
-void UpdateToastStyle() {
+void UpdateToastStyle(HWND hwnd) {
     FrameworkElement toastCenterView = nullptr;
     FrameworkElement toastCenterGrid = nullptr;
     if (!FindToastCenterElements(&toastCenterView, &toastCenterGrid)) {
@@ -1061,16 +1153,15 @@ void UpdateToastStyle() {
         return;
     }
 
-    g_toastThreadId = GetCurrentThreadId();
+    g_toastWindow = hwnd;
+    const Settings settings = GetSettings();
+    const Placement placement = EffectivePlacement(hwnd, settings);
+    const auto direction = GetAnimationDirection(settings, placement);
 
-    ApplyVerticalAlignment(toastCenterView);
+    ApplyVerticalAlignment(toastCenterView, placement.vertical);
     RemoveLegacyRotation(toastCenterGrid);
 
-    bool verticalSlide;
-    double slideSign;
-    GetSlideAxis(&verticalSlide, &slideSign);
-
-    if (verticalSlide) {
+    if (IsVerticalSlide(direction)) {
         HookToastDrag();
     }
 
@@ -1078,20 +1169,499 @@ void UpdateToastStyle() {
 
     EnumChildElements(toastCenterGrid, [&](FrameworkElement toastView) {
         if (IsToastViewName(toastView.Name())) {
-            ApplyToastViewStyle(toastView, systemFlowDirection);
+            ApplyToastViewStyle(toastView, systemFlowDirection, direction);
         }
 
         return false;  // continue enumeration to find all toast views
     });
 }
 
-void UpdateToastStyleSafe() {
+void UpdateToastStyleSafe(HWND hwnd) {
     try {
-        UpdateToastStyle();
+        UpdateToastStyle(hwnd);
     } catch (...) {
         HRESULT hr = winrt::to_hresult();
         Wh_Log(L"Error %08X", hr);
     }
+}
+
+// ICoreWindowInterop is declared in the Windows SDK's CoreWindow.h, which
+// Windhawk's MinGW headers do not provide.
+struct CoreWindowInterop : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE get_WindowHandle(HWND* hwnd) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_MessageHandled(boolean value) = 0;
+};
+
+HWND GetCurrentCoreWindowHandle() {
+    constexpr IID kCoreWindowInteropIid = {
+        0x45d64a29, 0xa63e, 0x4cb6,
+        {0xb4, 0x98, 0x57, 0x81, 0xd2, 0x98, 0xcb, 0x4f}};
+
+    auto coreWindow = winrt::Windows::UI::Core::CoreWindow::GetForCurrentThread();
+    auto* coreWindowAbi = static_cast<IUnknown*>(winrt::get_abi(coreWindow));
+    winrt::com_ptr<CoreWindowInterop> interop;
+    HWND hwnd = nullptr;
+    if (coreWindowAbi &&
+        SUCCEEDED(coreWindowAbi->QueryInterface(
+            kCoreWindowInteropIid, interop.put_void())) &&
+        SUCCEEDED(interop->get_WindowHandle(&hwnd))) {
+        return hwnd;
+    }
+    return nullptr;
+}
+
+using SetWindowPos_t = decltype(&SetWindowPos);
+SetWindowPos_t SetWindowPos_Original;
+
+struct ScreenRect {
+    double left;
+    double top;
+    double right;
+    double bottom;
+};
+
+struct ScreenOffset {
+    double x;
+    double y;
+};
+
+double DipToPixels(double dip, unsigned dpi) {
+    return dip * dpi / 96.0;
+}
+
+double DistanceSquared(double x, double y, const ScreenRect& rect) {
+    double dx = x - std::clamp(x, rect.left, rect.right);
+    double dy = y - std::clamp(y, rect.top, rect.bottom);
+    return dx * dx + dy * dy;
+}
+
+enum class AvoidanceDirection { horizontal, vertical };
+
+std::optional<AvoidanceDirection> ChooseAvoidanceDirection(
+    double cursorX,
+    double cursorY,
+    double threshold,
+    const std::vector<ScreenRect>& bodies,
+    ScreenOffset horizontalMove,
+    ScreenOffset verticalMove) {
+    auto distanceToStackSquared = [&](ScreenOffset move) {
+        double distance = std::numeric_limits<double>::infinity();
+        for (const ScreenRect& body : bodies) {
+            distance = std::min(distance, DistanceSquared(
+                cursorX - move.x, cursorY - move.y, body));
+        }
+        return distance;
+    };
+
+    const double current = distanceToStackSquared({0, 0});
+    if (current > threshold * threshold) {
+        return std::nullopt;
+    }
+
+    const double horizontal = distanceToStackSquared(horizontalMove);
+    const double vertical = distanceToStackSquared(verticalMove);
+    if (std::max(horizontal, vertical) <= current) {
+        return std::nullopt;
+    }
+    return horizontal >= vertical ? AvoidanceDirection::horizontal
+                                  : AvoidanceDirection::vertical;
+}
+
+struct TrackedToast {
+    FrameworkElement view;
+    winrt::event_token unloaded;
+    ULONG_PTR appearanceId;
+    bool confirmed;
+};
+
+struct MouseMonitor {
+    const HWND hwnd;
+    std::vector<TrackedToast> toasts;
+    ULONG_PTR nextAppearanceId = 0;
+    std::optional<POINT> lastMoveCursor;
+    bool closed = false;
+
+    // The UI thread sets these before startup and joins before changing them.
+    HANDLE thread = nullptr;
+    HANDLE stopEvent = nullptr;
+    DPI_AWARENESS_CONTEXT dpiContext = nullptr;
+    DWORD intervalMs = 0;
+    WPARAM generation = 0;
+    // Both 32-bit cursor coordinates fit in one atomic value on x86-64.
+    std::atomic<LPARAM> cursorPosition = 0;
+    std::atomic<bool> checkPending = false;
+
+    explicit MouseMonitor(HWND hwnd) : hwnd(hwnd) {}
+};
+
+// Registry membership is synchronized for settings changes and unload. Each
+// monitor's XAML objects and thread lifecycle belong to its window's UI thread.
+std::mutex g_mouseMonitorsMutex;
+std::unordered_map<HWND, std::shared_ptr<MouseMonitor>> g_mouseMonitors;
+std::atomic<WPARAM> g_mouseMonitorGeneration;
+UINT g_mouseCheckMessage;
+
+std::shared_ptr<MouseMonitor> FindMouseMonitor(HWND hwnd) {
+    std::lock_guard lock(g_mouseMonitorsMutex);
+    auto it = g_mouseMonitors.find(hwnd);
+    return it != g_mouseMonitors.end() ? it->second : nullptr;
+}
+
+std::vector<HWND> GetMonitoredWindows() {
+    std::lock_guard lock(g_mouseMonitorsMutex);
+    std::vector<HWND> windows;
+    for (const auto& [hwnd, monitor] : g_mouseMonitors) {
+        windows.push_back(hwnd);
+    }
+    return windows;
+}
+
+DWORD WINAPI MonitorMouse(void* parameter) {
+    auto& monitor = *static_cast<MouseMonitor*>(parameter);
+    if (monitor.dpiContext) {
+        SetThreadDpiAwarenessContext(monitor.dpiContext);
+    }
+
+    do {
+        POINT cursor;
+        if (GetCursorPos(&cursor)) {
+            monitor.cursorPosition = std::bit_cast<LPARAM>(cursor);
+            if (!monitor.checkPending.exchange(true) &&
+                !PostMessageW(monitor.hwnd, g_mouseCheckMessage,
+                              monitor.generation, 0)) {
+                monitor.checkPending = false;
+            }
+        }
+    } while (WaitForSingleObject(monitor.stopEvent, monitor.intervalMs) ==
+             WAIT_TIMEOUT);
+
+    return 0;
+}
+
+void StartMouseMonitor(MouseMonitor& monitor, const Settings& settings) {
+    if (monitor.thread || monitor.closed || monitor.toasts.empty() ||
+        g_unloading || !IsCornerPlacement(settings)) {
+        return;
+    }
+
+    monitor.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!monitor.stopEvent) {
+        Wh_Log(L"Mouse avoidance: creating stop event failed: %lu",
+               GetLastError());
+        return;
+    }
+
+    monitor.intervalMs = settings.mousePollIntervalMs;
+    monitor.dpiContext = GetWindowDpiAwarenessContext(monitor.hwnd);
+    monitor.generation = ++g_mouseMonitorGeneration;
+    monitor.checkPending = false;
+    monitor.thread = CreateThread(nullptr, 0, MonitorMouse, &monitor, 0, nullptr);
+    if (!monitor.thread) {
+        Wh_Log(L"Mouse avoidance: creating monitor thread failed: %lu",
+               GetLastError());
+        CloseHandle(monitor.stopEvent);
+        monitor.stopEvent = nullptr;
+    }
+}
+
+void StopMouseMonitor(MouseMonitor& monitor) {
+    if (monitor.thread) {
+        SetEvent(monitor.stopEvent);
+        // The worker only posts messages, so it cannot wait on this UI thread.
+        WaitForSingleObject(monitor.thread, INFINITE);
+        CloseHandle(monitor.thread);
+        CloseHandle(monitor.stopEvent);
+        monitor.thread = nullptr;
+        monitor.stopEvent = nullptr;
+    }
+}
+
+using ToastIterator = std::vector<TrackedToast>::iterator;
+
+ToastIterator FindTrackedToast(MouseMonitor& monitor,
+                               const FrameworkElement& view) {
+    return std::find_if(monitor.toasts.begin(), monitor.toasts.end(),
+                        [&](const TrackedToast& toast) {
+                            return toast.view == view;
+                        });
+}
+
+void RemoveTrackedToast(MouseMonitor& monitor, ToastIterator it) {
+    TrackedToast toast = std::move(*it);
+    monitor.toasts.erase(it);
+    if (toast.confirmed) {
+        monitor.lastMoveCursor.reset();
+    }
+    if (monitor.toasts.empty()) {
+        StopMouseMonitor(monitor);
+    }
+    toast.view.Unloaded(toast.unloaded);
+}
+
+ULONG_PTR TrackAppearingToast(MouseMonitor& monitor,
+                             FrameworkElement view,
+                             bool* added) {
+    auto it = FindTrackedToast(monitor, view);
+    if (it != monitor.toasts.end()) {
+        return it->appearanceId;
+    }
+
+    auto id = ++monitor.nextAppearanceId;
+    monitor.toasts.push_back({view, {}, id, false});
+    try {
+        monitor.toasts.back().unloaded = view.Unloaded(
+            [hwnd = monitor.hwnd, id](const auto&, const auto&) {
+                auto monitor = FindMouseMonitor(hwnd);
+                if (monitor) {
+                    auto it = std::ranges::find(monitor->toasts, id,
+                                                &TrackedToast::appearanceId);
+                    if (it != monitor->toasts.end()) {
+                        RemoveTrackedToast(*monitor, it);
+                    }
+                }
+            });
+    } catch (...) {
+        monitor.toasts.pop_back();
+        throw;
+    }
+    *added = true;
+    return id;
+}
+
+void GetToastBodyRects(const FrameworkElement& toastView,
+                       POINT clientOrigin,
+                       UINT dpi,
+                       std::vector<ScreenRect>& bodies) {
+    FrameworkElement mainGrid = FindChildByName(toastView, L"MainGrid");
+    if (!mainGrid) {
+        return;
+    }
+
+    // The reveal grids contain the rendered notification. The surrounding
+    // toast layout and its CoreWindow can extend past the body.
+    for (PCWSTR name : {L"RevealGrid", L"RevealGrid2"}) {
+        auto body = FindChildByName(mainGrid, name);
+        if (!body || body.Visibility() != Visibility::Visible) {
+            continue;
+        }
+        const auto width = static_cast<float>(body.ActualWidth());
+        const auto height = static_cast<float>(body.ActualHeight());
+        if (width <= 0 || height <= 0) {
+            continue;
+        }
+
+        auto bounds = body.TransformToVisual(nullptr).TransformBounds(
+            {0, 0, width, height});
+        if (bounds.Width > 0 && bounds.Height > 0) {
+            const double left = clientOrigin.x + DipToPixels(bounds.X, dpi);
+            const double top = clientOrigin.y + DipToPixels(bounds.Y, dpi);
+            bodies.push_back({left, top, left + DipToPixels(bounds.Width, dpi),
+                              top + DipToPixels(bounds.Height, dpi)});
+        }
+    }
+}
+
+double VerticalAlignmentShift(const FrameworkElement& view,
+                              VerticalAlignment alignment) {
+    auto parent = Media::VisualTreeHelper::GetParent(view).try_as<UIElement>();
+    if (!parent || view.VerticalAlignment() == alignment) {
+        return 0;
+    }
+
+    // The window keeps its size during a move, but switching edges also
+    // realigns the stack inside its XAML layout slot.
+    const auto slot = Controls::Primitives::LayoutInformation::GetLayoutSlot(view);
+    const auto margin = view.Margin();
+    const double top = slot.Y + margin.Top;
+    const double bottom = slot.Y + slot.Height - margin.Bottom - view.ActualHeight();
+    double destY = top;
+    if (alignment == VerticalAlignment::Bottom) {
+        destY = bottom;
+    } else if (alignment != VerticalAlignment::Top) {
+        destY = (top + bottom) / 2;
+    }
+    const auto current = view.TransformToVisual(parent).TransformPoint({0, 0});
+    const auto transform = parent.TransformToVisual(nullptr);
+    const auto origin = transform.TransformPoint(current);
+    const auto destination =
+        transform.TransformPoint({current.X, static_cast<float>(destY)});
+    return destination.Y - origin.Y;
+}
+
+void AvoidMouse(MouseMonitor& monitor, POINT cursor) {
+    const Settings settings = GetSettings();
+    if (g_unloading || !IsCornerPlacement(settings)) {
+        return;
+    }
+
+    if (monitor.lastMoveCursor) {
+        if (cursor.x == monitor.lastMoveCursor->x &&
+            cursor.y == monitor.lastMoveCursor->y) {
+            // Layout and slide animations can still be settling after a move.
+            return;
+        }
+        monitor.lastMoveCursor.reset();
+    }
+
+    HWND hwnd = monitor.hwnd;
+    RECT rect;
+    POINT origin{};
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (!dpi || !GetWindowRect(hwnd, &rect) || IsRectEmpty(&rect) ||
+        !ClientToScreen(hwnd, &origin)) {
+        return;
+    }
+
+    HMONITOR display = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+    RECT area;
+    if (!display || display != MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL) ||
+        !GetMonitorWorkArea(display, &area)) {
+        return;
+    }
+
+    FrameworkElement toastCenterView = nullptr;
+    FrameworkElement toastCenterGrid = nullptr;
+    if (!FindToastCenterElements(&toastCenterView, &toastCenterGrid)) {
+        return;
+    }
+
+    std::vector<ScreenRect> bodies;
+    for (const auto& toast : monitor.toasts) {
+        if (toast.confirmed &&
+            Media::VisualTreeHelper::GetParent(toast.view)
+                    .try_as<FrameworkElement>() == toastCenterGrid) {
+            GetToastBodyRects(toast.view, origin, dpi, bodies);
+        }
+    }
+    if (bodies.empty()) {
+        return;
+    }
+
+    const Placement current = EffectivePlacement(hwnd, settings);
+    const Placement horizontal = {
+        current.horizontal == HorizontalPlacement::right
+            ? HorizontalPlacement::left : HorizontalPlacement::right,
+        current.vertical};
+    const Placement vertical = {
+        current.horizontal,
+        current.vertical == VerticalPlacement::bottom
+            ? VerticalPlacement::top : VerticalPlacement::bottom};
+
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    auto candidatePosition = [&](Placement placement) {
+        return PositionInWorkArea(area, width, height, placement, settings, dpi,
+                                  dpi);
+    };
+    const POINT horizontalPos = candidatePosition(horizontal);
+    const POINT verticalPos = candidatePosition(vertical);
+    const double verticalShift = VerticalAlignmentShift(
+        toastCenterView, ToastVerticalAlignment(vertical.vertical));
+    auto offset = [&](POINT pos) -> ScreenOffset {
+        return {static_cast<double>(pos.x) - rect.left,
+                static_cast<double>(pos.y) - rect.top};
+    };
+    ScreenOffset verticalMove = offset(verticalPos);
+    verticalMove.y += DipToPixels(verticalShift, dpi);
+
+    auto direction = ChooseAvoidanceDirection(
+        cursor.x, cursor.y, DipToPixels(settings.mouseAvoidanceDistance, dpi),
+        bodies, offset(horizontalPos), verticalMove);
+    if (!direction || g_unloading || monitor.closed || monitor.toasts.empty()) {
+        return;
+    }
+
+    const bool moveHorizontally = *direction == AvoidanceDirection::horizontal;
+    const POINT dest = moveHorizontally ? horizontalPos : verticalPos;
+    HANDLE previous = GetPropW(hwnd, kAvoidanceCornerProp);
+    if (!SetPropW(hwnd, kAvoidanceCornerProp,
+                  EncodeCorner(moveHorizontally ? horizontal : vertical))) {
+        Wh_Log(L"Mouse avoidance: sharing corner failed: %lu", GetLastError());
+        return;
+    }
+
+    // The placement hook blocks native move-only requests. Publish the corner
+    // before moving so any concurrent Explorer placement uses it as well.
+    if (!SetWindowPos_Original(hwnd, nullptr, dest.x, dest.y, 0, 0,
+                               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                                   SWP_NOOWNERZORDER)) {
+        Wh_Log(L"Mouse avoidance: moving window failed: %lu", GetLastError());
+        if (!monitor.closed) {
+            if (previous) {
+                SetPropW(hwnd, kAvoidanceCornerProp, previous);
+            } else {
+                RemovePropW(hwnd, kAvoidanceCornerProp);
+            }
+        }
+        return;
+    }
+
+    if (!monitor.closed) {
+        monitor.lastMoveCursor = cursor;
+        UpdateToastStyleSafe(hwnd);
+    }
+}
+
+LRESULT CALLBACK MouseMonitorSubclassProc(HWND hwnd,
+                                         UINT message,
+                                         WPARAM wParam,
+                                         LPARAM lParam,
+                                         UINT_PTR subclassId,
+                                         DWORD_PTR) {
+    if (message == WM_NCDESTROY || message == g_mouseCheckMessage) {
+        auto monitor = FindMouseMonitor(hwnd);
+        if (monitor && (message == WM_NCDESTROY || (wParam == 0 && g_unloading))) {
+            monitor->closed = true;
+            StopMouseMonitor(*monitor);
+            auto toasts = std::move(monitor->toasts);
+            for (const auto& toast : toasts) {
+                toast.view.Unloaded(toast.unloaded);
+            }
+            RemovePropW(hwnd, kAvoidanceCornerProp);
+            RemoveWindowSubclass(hwnd, MouseMonitorSubclassProc, subclassId);
+            std::lock_guard lock(g_mouseMonitorsMutex);
+            g_mouseMonitors.erase(hwnd);
+        } else if (monitor && monitor->thread && wParam == monitor->generation &&
+                   monitor->checkPending && !g_unloading) {
+            try {
+                auto cursor = std::bit_cast<POINT>(monitor->cursorPosition.load());
+                AvoidMouse(*monitor, cursor);
+            } catch (...) {
+                HRESULT hr = winrt::to_hresult();
+                Wh_Log(L"Mouse avoidance: checking notification bodies failed: %08X",
+                       hr);
+            }
+            if (wParam == monitor->generation) {
+                monitor->checkPending = false;
+            }
+        }
+        if (message == g_mouseCheckMessage) {
+            return 0;
+        }
+    }
+
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+std::shared_ptr<MouseMonitor> EnsureMouseMonitor(HWND hwnd) {
+    std::lock_guard lock(g_mouseMonitorsMutex);
+    if (g_unloading || !g_mouseCheckMessage) {
+        return nullptr;
+    }
+
+    auto it = g_mouseMonitors.find(hwnd);
+    if (it != g_mouseMonitors.end()) {
+        return it->second;
+    }
+
+    auto monitor = std::make_shared<MouseMonitor>(hwnd);
+    g_mouseMonitors.emplace(hwnd, monitor);
+    if (!SetWindowSubclass(hwnd, MouseMonitorSubclassProc, 0, 0)) {
+        Wh_Log(L"Mouse avoidance: subclassing the toast window failed");
+        g_mouseMonitors.erase(hwnd);
+        return nullptr;
+    }
+    return monitor;
 }
 
 using VisualStateManager_GoToState_t = int32_t(WINAPI*)(void* pThis,
@@ -1105,22 +1675,52 @@ int32_t WINAPI VisualStateManager_GoToState_Hook(void* pThis,
                                                  void* stateName,
                                                  bool useTransitions,
                                                  bool* succeeded) {
-    // A toast's transitions are created when it's first shown, right before
-    // they start, so the toast's style is also applied here.
     const auto& state = *reinterpret_cast<const winrt::hstring*>(&stateName);
-    if (useTransitions && control && IsSlideState(state)) {
+    const bool appearing = state == L"Appearing";
+    std::shared_ptr<MouseMonitor> monitor;
+    FrameworkElement toastView = nullptr;
+    ULONG_PTR appearanceId = 0;
+    bool added = false;
+    if (control && IsSlideState(state)) {
         try {
             winrt::Windows::Foundation::IInspectable object{nullptr};
             winrt::copy_from_abi(object, control);
-            auto toastView = object.try_as<FrameworkElement>();
+            toastView = object.try_as<FrameworkElement>();
             if (toastView && IsToastViewName(toastView.Name())) {
                 auto toastCenterGrid =
                     Media::VisualTreeHelper::GetParent(toastView)
                         .try_as<FrameworkElement>();
                 if (toastCenterGrid &&
                     toastCenterGrid.Name() == L"ToastCenterGrid") {
-                    ApplyToastViewStyle(toastView,
-                                        toastCenterGrid.FlowDirection());
+                    if (HWND hwnd = GetCurrentCoreWindowHandle()) {
+                        const Settings settings = GetSettings();
+                        g_toastWindow = hwnd;
+                        if (appearing) {
+                            monitor = EnsureMouseMonitor(hwnd);
+                            if (monitor) {
+                                appearanceId =
+                                    TrackAppearingToast(*monitor, toastView, &added);
+                                StartMouseMonitor(*monitor, settings);
+                            }
+                        } else if ((monitor = FindMouseMonitor(hwnd))) {
+                            auto it = FindTrackedToast(*monitor, toastView);
+                            if (it != monitor->toasts.end()) {
+                                appearanceId = it->appearanceId;
+                            }
+                        }
+
+                        // Transition storyboards are created just before they run.
+                        if (useTransitions) {
+                            auto direction = GetAnimationDirection(
+                                settings, EffectivePlacement(hwnd, settings));
+                            ApplyToastViewStyle(toastView,
+                                                toastCenterGrid.FlowDirection(),
+                                                direction);
+                            if (IsVerticalSlide(direction)) {
+                                HookToastDrag();
+                            }
+                        }
+                    }
                 }
             }
         } catch (...) {
@@ -1129,8 +1729,27 @@ int32_t WINAPI VisualStateManager_GoToState_Hook(void* pThis,
         }
     }
 
-    return VisualStateManager_GoToState_Original(pThis, control, stateName,
-                                                 useTransitions, succeeded);
+    HRESULT result = VisualStateManager_GoToState_Original(
+        pThis, control, stateName, useTransitions, succeeded);
+    if (appearanceId && !monitor->closed) {
+        auto it = FindTrackedToast(*monitor, toastView);
+        // An Unloaded event or another transition may have run in the call.
+        if (it != monitor->toasts.end() && it->appearanceId == appearanceId) {
+            if (SUCCEEDED(result) && succeeded && *succeeded) {
+                if (appearing) {
+                    if (!it->confirmed) {
+                        it->confirmed = true;
+                        monitor->lastMoveCursor.reset();
+                    }
+                } else {
+                    RemoveTrackedToast(*monitor, it);
+                }
+            } else if (added && !it->confirmed) {
+                RemoveTrackedToast(*monitor, it);
+            }
+        }
+    }
+    return result;
 }
 
 // GoToState is a static method, hooked through the VisualStateManager
@@ -1180,8 +1799,6 @@ bool HookVisualStateManagerGoToState() {
     return true;
 }
 
-using SetWindowPos_t = decltype(&SetWindowPos);
-SetWindowPos_t SetWindowPos_Original;
 BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
                               HWND hWndInsertAfter,
                               int X,
@@ -1216,14 +1833,14 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
         Y = rc.top;
     }
 
-    AdjustCoreWindowPos(&X, &Y, &cx, &cy);
+    AdjustCoreWindowPos(hWnd, &X, &Y, &cx, &cy);
 
     BOOL ret =
         SetWindowPos_Original(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
 
     if (g_target == Target::ShellExperienceHost &&
         GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId()) {
-        UpdateToastStyleSafe();
+        UpdateToastStyleSafe(hWnd);
     }
 
     return ret;
@@ -1283,27 +1900,53 @@ bool RunFromWindowThread(HWND hWnd,
 
 namespace ShellExperienceHost {
 
-void ApplySettings() {
-    for (HWND hCoreWnd : GetCoreWindows()) {
-        Wh_Log(L"Adjusting core window %08X", (DWORD)(ULONG_PTR)hCoreWnd);
-
-        RECT rc;
-        if (!GetWindowRect(hCoreWnd, &rc)) {
-            continue;
+void ApplySettings(bool resetPlacement,
+                   std::vector<HWND> windows = GetMonitoredWindows()) {
+    for (HWND hwnd : GetCoreWindows()) {
+        if (std::find(windows.begin(), windows.end(), hwnd) == windows.end()) {
+            windows.push_back(hwnd);
         }
+    }
 
-        int x = rc.left;
-        int y = rc.top;
-        int cx = rc.right - rc.left;
-        int cy = rc.bottom - rc.top;
-
-        AdjustCoreWindowPos(&x, &y, &cx, &cy);
-
-        SetWindowPos_Original(hCoreWnd, nullptr, x, y, cx, cy,
-                              SWP_NOZORDER | SWP_NOACTIVATE);
+    for (HWND hwnd : windows) {
+        struct ApplySettingsParams {
+            HWND hwnd;
+            bool resetPlacement;
+        } params{hwnd, resetPlacement};
 
         RunFromWindowThread(
-            hCoreWnd, [](PVOID) { UpdateToastStyleSafe(); }, nullptr);
+            hwnd,
+            [](PVOID parameter) {
+                const auto& [hwnd, resetPlacement] =
+                    *static_cast<ApplySettingsParams*>(parameter);
+                auto monitor = FindMouseMonitor(hwnd);
+                if (monitor) {
+                    StopMouseMonitor(*monitor);
+                }
+
+                if (resetPlacement) {
+                    RemovePropW(hwnd, kAvoidanceCornerProp);
+                    if (monitor) {
+                        monitor->lastMoveCursor.reset();
+                    }
+                    RECT rc;
+                    if (GetWindowRect(hwnd, &rc)) {
+                        int x = rc.left;
+                        int y = rc.top;
+                        int cx = rc.right - rc.left;
+                        int cy = rc.bottom - rc.top;
+                        AdjustCoreWindowPos(hwnd, &x, &y, &cx, &cy);
+                        SetWindowPos_Original(hwnd, nullptr, x, y, cx, cy,
+                                              SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+
+                UpdateToastStyleSafe(hwnd);
+                if (monitor) {
+                    StartMouseMonitor(*monitor, GetSettings());
+                }
+            },
+            &params);
     }
 }
 
@@ -1334,47 +1977,68 @@ bool HookTwinuiPcshellSymbols() {
     return true;
 }
 
-void LoadSettings() {
-    g_settings.monitor = Wh_GetIntSetting(L"monitor");
-    g_settings.monitorInterfaceName =
+bool LoadSettings() {
+    Settings settings{};
+    settings.monitor = Wh_GetIntSetting(L"monitor");
+    auto monitorInterfaceName =
         WindhawkUtils::StringSetting::make(L"monitorInterfaceName");
+    settings.monitorInterfaceName = monitorInterfaceName.get();
 
     PCWSTR horizontalPlacement = Wh_GetStringSetting(L"horizontalPlacement");
-    g_settings.horizontalPlacement = HorizontalPlacement::right;
+    settings.horizontalPlacement = HorizontalPlacement::right;
     if (wcscmp(horizontalPlacement, L"left") == 0) {
-        g_settings.horizontalPlacement = HorizontalPlacement::left;
+        settings.horizontalPlacement = HorizontalPlacement::left;
     } else if (wcscmp(horizontalPlacement, L"center") == 0) {
-        g_settings.horizontalPlacement = HorizontalPlacement::center;
+        settings.horizontalPlacement = HorizontalPlacement::center;
     }
     Wh_FreeStringSetting(horizontalPlacement);
 
-    g_settings.horizontalDistanceFromScreenEdge =
+    settings.horizontalDistanceFromScreenEdge =
         Wh_GetIntSetting(L"horizontalDistanceFromScreenEdge");
 
     PCWSTR verticalPlacement = Wh_GetStringSetting(L"verticalPlacement");
-    g_settings.verticalPlacement = VerticalPlacement::bottom;
+    settings.verticalPlacement = VerticalPlacement::bottom;
     if (wcscmp(verticalPlacement, L"top") == 0) {
-        g_settings.verticalPlacement = VerticalPlacement::top;
+        settings.verticalPlacement = VerticalPlacement::top;
     } else if (wcscmp(verticalPlacement, L"center") == 0) {
-        g_settings.verticalPlacement = VerticalPlacement::center;
+        settings.verticalPlacement = VerticalPlacement::center;
     }
     Wh_FreeStringSetting(verticalPlacement);
 
-    g_settings.verticalDistanceFromScreenEdge =
+    settings.verticalDistanceFromScreenEdge =
         Wh_GetIntSetting(L"verticalDistanceFromScreenEdge");
 
+    settings.mouseAvoidanceDistance =
+        std::max(0, Wh_GetIntSetting(L"mouseAvoidanceDistance"));
+    const int interval = Wh_GetIntSetting(L"mousePollIntervalMs");
+    settings.mousePollIntervalMs =
+        interval > 0 ? static_cast<DWORD>(interval) : kDefaultMousePollIntervalMs;
+
     PCWSTR animationDirection = Wh_GetStringSetting(L"animationDirection");
-    g_settings.animationDirection = AnimationDirection::automatic;
+    settings.animationDirection = AnimationDirection::automatic;
     if (wcscmp(animationDirection, L"fromLeft") == 0) {
-        g_settings.animationDirection = AnimationDirection::fromLeft;
+        settings.animationDirection = AnimationDirection::fromLeft;
     } else if (wcscmp(animationDirection, L"fromRight") == 0) {
-        g_settings.animationDirection = AnimationDirection::fromRight;
+        settings.animationDirection = AnimationDirection::fromRight;
     } else if (wcscmp(animationDirection, L"fromTop") == 0) {
-        g_settings.animationDirection = AnimationDirection::fromTop;
+        settings.animationDirection = AnimationDirection::fromTop;
     } else if (wcscmp(animationDirection, L"fromBottom") == 0) {
-        g_settings.animationDirection = AnimationDirection::fromBottom;
+        settings.animationDirection = AnimationDirection::fromBottom;
     }
     Wh_FreeStringSetting(animationDirection);
+
+    std::lock_guard lock(g_settingsMutex);
+    const bool placementChanged =
+        settings.monitor != g_settings.monitor ||
+        settings.monitorInterfaceName != g_settings.monitorInterfaceName ||
+        settings.horizontalPlacement != g_settings.horizontalPlacement ||
+        settings.horizontalDistanceFromScreenEdge !=
+            g_settings.horizontalDistanceFromScreenEdge ||
+        settings.verticalPlacement != g_settings.verticalPlacement ||
+        settings.verticalDistanceFromScreenEdge !=
+            g_settings.verticalDistanceFromScreenEdge;
+    g_settings = std::move(settings);
+    return placementChanged;
 }
 
 BOOL Wh_ModInit() {
@@ -1409,6 +2073,8 @@ BOOL Wh_ModInit() {
                                    &SetWindowPos_Original);
 
     if (g_target == Target::ShellExperienceHost) {
+        g_mouseCheckMessage = RegisterWindowMessageW(
+            L"Windhawk_NotificationMouseCheck_" WH_MOD_ID);
         HookVisualStateManagerGoToState();
     }
 
@@ -1428,7 +2094,7 @@ void Wh_ModAfterInit() {
     Wh_Log(L">");
 
     if (g_target == Target::ShellExperienceHost) {
-        ShellExperienceHost::ApplySettings();
+        ShellExperienceHost::ApplySettings(true);
     }
 }
 
@@ -1438,7 +2104,12 @@ void Wh_ModBeforeUninit() {
     g_unloading = true;
 
     if (g_target == Target::ShellExperienceHost) {
-        ShellExperienceHost::ApplySettings();
+        auto windows = GetMonitoredWindows();
+        for (HWND hwnd : windows) {
+            // A zero generation requests synchronous teardown during unload.
+            SendMessageW(hwnd, g_mouseCheckMessage, 0, 0);
+        }
+        ShellExperienceHost::ApplySettings(true, std::move(windows));
     }
 }
 
@@ -1449,9 +2120,9 @@ void Wh_ModUninit() {
 void Wh_ModSettingsChanged() {
     Wh_Log(L">");
 
-    LoadSettings();
+    const bool placementChanged = LoadSettings();
 
     if (g_target == Target::ShellExperienceHost) {
-        ShellExperienceHost::ApplySettings();
+        ShellExperienceHost::ApplySettings(placementChanged);
     }
 }
